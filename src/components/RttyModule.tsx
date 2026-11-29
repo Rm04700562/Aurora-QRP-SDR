@@ -122,8 +122,8 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
         const active = isPoweredOn && (isRttyTelemetry || isSendingRtty);
         const markOn = isRttyTelemetry ? Boolean(tel?.markActive) : true;
 
-        setToneActive(active);
-        setActiveToneMark(markOn);
+        setToneActive((prev) => (prev === active ? prev : active));
+        setActiveToneMark((prev) => (prev === markOn ? prev : markOn));
 
         phase += active ? 0.38 : 0.12;
         ctx.save();
@@ -566,8 +566,9 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
             <button
               type="button"
               data-testid="rtty-log-qso-button"
-              onClick={() => onLogQso(dxCall || 'DX1AA', 'RTTY')}
-              className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer"
+              disabled={!isPoweredOn}
+              onClick={() => onLogQso(dxCall.trim(), 'RTTY')}
+              className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               title="Log RTTY contact to station logbook"
             >
               <BookPlus className="w-2.5 h-2.5" />

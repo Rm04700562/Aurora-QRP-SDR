@@ -455,5 +455,76 @@ test('JTTY 6-unit JIS Katakana/Latin codec, Romaji converter, and FSK DSP roundt
   assert.equal(decFast.text, fastMsg);
 });
 
+import { DX_CLUSTER_SPOT_TTL_MS, pruneExpiredClusterSpots } from './digitalModes';
+
+test('geographic block numbers allocate accurate division, call area, CQ, and ITU zones for ham and non-ham callsigns', () => {
+  // Non-ham HR and provisional SWL division blocks
+  const ukHr = resolvePrefixCountryInfo('26HR001');
+  assert.equal(ukHr?.operatorType, 'HR');
+  assert.equal(ukHr?.countryCode, 'GB');
+  assert.equal(ukHr?.divisionPrefix, '26');
+  assert.equal(ukHr?.cqZone, 14);
+  assert.equal(ukHr?.ituZone, 27);
+  assert.equal(ukHr?.qth.grid, 'IO91');
+
+  const ukSwl = resolvePrefixCountryInfo('26SWL452');
+  assert.equal(ukSwl?.operatorType, 'HR');
+  assert.equal(ukSwl?.divisionPrefix, '26');
+  assert.equal(ukSwl?.cqZone, 14);
+  assert.equal(ukSwl?.ituZone, 27);
+
+  const zaHr = resolvePrefixCountryInfo('44HR012');
+  assert.equal(zaHr?.operatorType, 'HR');
+  assert.equal(zaHr?.divisionPrefix, '44');
+  assert.equal(zaHr?.cqZone, 38);
+  assert.equal(zaHr?.ituZone, 57);
+  assert.equal(zaHr?.qth.grid, 'JF96');
+
+  // Licensed ham blocks: UK sub-entities, US 2-letter FCC districts, JA districts, ZS areas
+  const scot = resolvePrefixCountryInfo('GM4ABC');
+  assert.equal(scot?.operatorType, 'HAM');
+  assert.equal(scot?.divisionPrefix, '108');
+  assert.equal(scot?.cqZone, 14);
+  assert.equal(scot?.ituZone, 27);
+  assert.equal(scot?.callArea, '4');
+
+  const ny2 = resolvePrefixCountryInfo('KC2XYZ');
+  assert.equal(ny2?.operatorType, 'HAM');
+  assert.equal(ny2?.countryCode, 'US');
+  assert.equal(ny2?.divisionPrefix, '2');
+  assert.equal(ny2?.callArea, '2');
+  assert.equal(ny2?.cqZone, 5);
+  assert.equal(ny2?.ituZone, 8);
+  assert.equal(ny2?.qth.grid, 'FN30');
+
+  const chicago9 = resolvePrefixCountryInfo('KD9ABC');
+  assert.equal(chicago9?.callArea, '9');
+  assert.equal(chicago9?.cqZone, 4);
+  assert.equal(chicago9?.ituZone, 7);
+  assert.equal(chicago9?.qth.grid, 'EN61');
+
+  const tokyo1 = resolvePrefixCountryInfo('JH1XYZ');
+  assert.equal(tokyo1?.countryCode, 'JP');
+  assert.equal(tokyo1?.divisionPrefix, '25');
+  assert.equal(tokyo1?.callArea, '1');
+  assert.equal(tokyo1?.cqZone, 25);
+  assert.equal(tokyo1?.ituZone, 45);
+});
+
+test('pruneExpiredClusterSpots retains fresh spots and removes live spots after 30 minutes', () => {
+  assert.equal(DX_CLUSTER_SPOT_TTL_MS, 30 * 60 * 1000);
+  const now = 1_700_000_000_000;
+  const fresh = { id: 's-fresh', createdAt: now - 5 * 60_000 };
+  const boundaryKeep = { id: 's-edge', createdAt: now - (30 * 60_000 - 1) };
+  const expiredAtBoundary = { id: 's-expired-exact', createdAt: now - 30 * 60_000 };
+  const old = { id: 's-old', createdAt: now - 45 * 60_000 };
+
+  const pruned = pruneExpiredClusterSpots([fresh, boundaryKeep, expiredAtBoundary, old], now);
+  assert.deepEqual(
+    pruned.map((s) => s.id),
+    ['s-fresh', 's-edge']
+  );
+});
+
 
 

@@ -161,6 +161,11 @@ test('mic visual badge accurately reflects RX, TX Mic Live, and digital TX state
     isMicLive: true,
     isTx: true,
   });
+  assert.deepEqual(getMicBadgeVisual(true, true, false, 'DIGITAL'), {
+    label: 'DIGITAL TX',
+    isMicLive: false,
+    isTx: true,
+  });
 });
 
 test('transceiver powers ON with audio enabled and RX mic off on startup', () => {

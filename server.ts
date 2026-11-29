@@ -29,6 +29,7 @@ import {
   formatHrCallsign,
   getHrCountrySpec,
   isValidHamCallsign,
+  pruneExpiredClusterSpots,
   resolveGridForCallsign,
   resolvePrefixCountryInfo,
   sanitizeFt8Message,
@@ -78,6 +79,9 @@ const callsignRegistry: CallsignRecord[] = [
     type: 'HAM',
     countryCode: 'ZA',
     countryName: 'South Africa',
+    divisionPrefix: '44',
+    cqZone: 38,
+    ituZone: 57,
     operatorName: 'ZS1ROM Net Control (Cape Town)',
     grid: 'JF96',
     createdAt: '2026-11-24 08:00 UTC',
@@ -104,9 +108,17 @@ function loadCallsignStore() {
       callsignRegistry.splice(
         0,
         callsignRegistry.length,
-        ...parsed.registry.map((rec) =>
-          rec.callsign === 'ZS1ROM' ? { ...rec, grid: 'JF96' } : rec
-        )
+        ...parsed.registry.map((rec) => {
+          const geo = resolvePrefixCountryInfo(rec.callsign);
+          const countrySpec = getHrCountrySpec(rec.countryCode || geo?.countryCode || 'GB');
+          return {
+            ...rec,
+            divisionPrefix: rec.divisionPrefix ?? geo?.divisionPrefix ?? countrySpec.division,
+            cqZone: rec.cqZone ?? geo?.cqZone ?? countrySpec.cqZone,
+            ituZone: rec.ituZone ?? geo?.ituZone ?? countrySpec.ituZone,
+            grid: rec.callsign === 'ZS1ROM' ? 'JF96' : rec.grid,
+          };
+        })
       );
     }
     if (parsed.assignedRadios) {
@@ -140,6 +152,14 @@ function saveCallsignStore() {
 loadCallsignStore();
 
 const dxClusterSpots: DxClusterSpot[] = [];
+
+function pruneServerClusterSpots(nowMs = Date.now()): boolean {
+  const valid = pruneExpiredClusterSpots(dxClusterSpots, nowMs);
+  if (valid.length === dxClusterSpots.length) return false;
+  dxClusterSpots.splice(0, dxClusterSpots.length, ...valid);
+  broadcastToAll({ type: 'cluster:sync', spots: dxClusterSpots });
+  return true;
+}
 
 // Strictly real user-logged QSOs only (zero simulated seed entries)
 const qsoLog: QsoEntry[] = [];
@@ -541,6 +561,8 @@ async function startServer() {
       countryCode: countrySpec.code,
       countryName: countrySpec.name,
       divisionPrefix: countrySpec.division,
+      cqZone: countrySpec.cqZone,
+      ituZone: countrySpec.ituZone,
       operatorName,
       grid,
       createdAt,
@@ -629,6 +651,9 @@ async function startServer() {
       type: 'HAM',
       countryCode,
       countryName: resolvedCountryName,
+      divisionPrefix: prefixInfo?.divisionPrefix ?? countrySpec.division,
+      cqZone: prefixInfo?.cqZone ?? countrySpec.cqZone,
+      ituZone: prefixInfo?.ituZone ?? countrySpec.ituZone,
       operatorName,
       grid,
       createdAt,
@@ -661,10 +686,12 @@ async function startServer() {
   // Live DX Cluster API
   // -------------------------------------------------------------------------
   app.get('/api/cluster', (_req, res) => {
+    pruneServerClusterSpots();
     res.json({ spots: dxClusterSpots });
   });
 
   app.post('/api/cluster', (req, res) => {
+    pruneServerClusterSpots();
     const body = req.body ?? {};
     const spotter = sanitizeCallsign(body.spotter);
     const dxCall = sanitizeCallsign(body.dxCall);
@@ -962,11 +989,13 @@ async function startServer() {
 
     clients.set(clientId, { ws, station: initialStation });
 
+    pruneServerClusterSpots();
     ws.send(
       JSON.stringify({
         type: 'welcome',
         clientId,
         propagation: sharedPropagation,
+        clusterSpots: dxClusterSpots,
       })
     );
     broadcastAllStations();
@@ -1029,7 +1058,7 @@ async function startServer() {
           isTransmitting:
             typeof msg.isTransmitting === 'boolean' ? msg.isTransmitting : conn.station.isTransmitting,
           cwText: typeof msg.cwText === 'string' ? msg.cwText.slice(0, 80) : conn.station.cwText,
-          operatorType: /^\d+HR\d+$/.test(nextCall) ? 'HR' : 'HAM',
+          operatorType: /^\d+(?:HR|SWL)\d+$/.test(nextCall) ? 'HR' : 'HAM',
           lastActiveAt: Date.now(),
         };
         conn.station = next;
@@ -1212,6 +1241,11 @@ async function startServer() {
     timer.unref?.();
   };
   scheduleNextHourlyPropagation();
+
+  const clusterPruneTimer = setInterval(() => {
+    pruneServerClusterSpots();
+  }, 15_000);
+  clusterPruneTimer.unref?.();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Aurora 100W SDR server listening on http://localhost:${PORT}`);

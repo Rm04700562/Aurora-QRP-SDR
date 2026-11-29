@@ -663,7 +663,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                   data-testid="ft8-log-qso-button"
                   disabled={!isPoweredOn}
                   onClick={() =>
-                    onLogQso(resolvedFt8Target?.dxCall || ft8DxCall || 'DX1AA', 'FT8')
+                    onLogQso((resolvedFt8Target?.dxCall || ft8DxCall || '').trim(), 'FT8')
                   }
                   className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   title="Log FT8 QSO to station logbook"
@@ -758,7 +758,8 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                           type="button"
                           data-testid="ft8-reply-button"
                           disabled={!isPoweredOn || isSendingFt8}
-                          aria-label={`Reply to ${row.callsign}`}
+                          aria-label={`Select reply to ${row.callsign}`}
+                          title={`Select reply to ${row.callsign} (press TX FT8 to transmit)`}
                           onClick={() => {
                             if (!isPoweredOn || isSendingFt8) return;
                             const reply = buildFt8AutoReplyPayload(
@@ -770,7 +771,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                             setFt8DxCall(reply.dxCall);
                             setFt8Message(reply.message);
                             setFt8AudioFreq(reply.audioFreqHz);
-                            onSendFt8(reply.message, reply.audioFreqHz);
                           }}
                           className="px-2 py-0.5 rounded border border-emerald-300 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-[9.5px] uppercase tracking-wider shrink-0 cursor-pointer transition-colors shadow-[0_0_8px_rgba(16,185,129,0.35)] disabled:opacity-40 disabled:cursor-not-allowed"
                         >
@@ -803,6 +803,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8DxCall('');
                 setFt8Message(formatFt8Cq(callsign, qth.grid));
               }}
+              title="Select CQ message (press TX FT8 to transmit)"
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-emerald-400 text-[10px] font-mono-tabular text-emerald-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               CQ
@@ -822,12 +823,11 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8DxCall(target.dxCall);
                 setFt8AudioFreq(target.audioFreqHz);
                 setFt8Message(target.message);
-                onSendFt8(target.message, target.audioFreqHz);
               }}
               title={
                 resolvedFt8Target
-                  ? `Send signal report ${resolvedFt8Target.report} to ${resolvedFt8Target.dxCall}`
-                  : 'Send signal report (-07) on current FT8 frequency'
+                  ? `Select signal report ${resolvedFt8Target.report} for ${resolvedFt8Target.dxCall} (press TX FT8 to transmit)`
+                  : 'Select signal report (-07) on current FT8 frequency (press TX FT8 to transmit)'
               }
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[10px] font-mono-tabular text-sky-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -845,12 +845,11 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8DxCall(dxCall);
                 setFt8AudioFreq(audioFreqHz);
                 setFt8Message(rr73Message);
-                onSendFt8(rr73Message, audioFreqHz);
               }}
               title={
                 resolvedFt8Target
-                  ? `Send RR73 QSO confirmation to ${resolvedFt8Target.dxCall}`
-                  : 'Send RR73 confirmation on current FT8 frequency'
+                  ? `Select RR73 QSO confirmation for ${resolvedFt8Target.dxCall} (press TX FT8 to transmit)`
+                  : 'Select RR73 confirmation on current FT8 frequency (press TX FT8 to transmit)'
               }
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[10px] font-mono-tabular text-slate-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -976,7 +975,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
             <div className="rounded border border-[#1c2c40] bg-[#050a11] p-1.5 flex flex-col gap-1 min-h-[100px]">
               <div className="flex items-center justify-between text-[10px] font-display font-semibold uppercase tracking-wider text-sky-300">
                 <span>Live DX Cluster Spots ({clusterSpots.length})</span>
-                <span className="font-mono-tabular text-slate-400">Real-Time Mesh</span>
+                <span className="font-mono-tabular text-slate-400">Real-Time Mesh · 30m TTL</span>
               </div>
               <div className="flex-1 overflow-y-auto space-y-1 max-h-[96px]" data-testid="cluster-spots-feed">
                 {clusterSpots.length === 0 ? (

@@ -219,7 +219,8 @@ export function getMicBadgeVisual(
   micActive: boolean,
   mode: RadioMode
 ): MicBadgeVisual {
-  const isDigital = mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8';
+  const isDigital =
+    mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL';
   if (!isPoweredOn) {
     return { label: 'Off', isMicLive: false, isTx: false };
   }

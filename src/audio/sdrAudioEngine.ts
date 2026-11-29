@@ -1,4 +1,4 @@
-import { morseTimeline } from '../radio/physics';
+import { morseTimeline, PropagationRating } from '../radio/physics';
 import { shouldSampleBasebandSpectrum } from '../radio/waterfall';
 import {
   encodeFt8Tones,
@@ -21,6 +21,7 @@ import {
   createNoiseBlankerCurve,
 } from './noiseBlanker';
 import {
+  computeAntennaPropagationRxProfile,
   computeCalibratedAfGain,
   computeRadioVoiceFilterParams,
   computeSidetoneGain,
@@ -45,6 +46,16 @@ export interface SdrAudioParams {
   auroraFlutter: number;
   compressionPct?: number; // 0..100
   isPoweredOn?: boolean;
+  antennaNoiseRejectionDb?: number;
+  antennaBandResonant?: boolean;
+  antennaSwr?: number;
+  antennaForwardGainDbi?: number;
+  txAudioDrive?: number;
+  sidetoneGainScale?: number;
+  propagationRating?: PropagationRating;
+  kIndex?: number;
+  auroraActive?: boolean;
+  sporadicE?: boolean;
 }
 
 export class SdrAudioEngine {
@@ -324,7 +335,7 @@ export class SdrAudioEngine {
     this.masterGain.gain.setTargetAtTime(af, now, 0.02);
 
     if (this.sidetoneGain) {
-      const side = computeSidetoneGain(next.afGainPct, next.audioEnabled, powered);
+      const side = computeSidetoneGain(next.afGainPct, next.audioEnabled, powered) * (next.sidetoneGainScale ?? 1.0);
       this.sidetoneGain.gain.setTargetAtTime(side, now, 0.015);
     }
 
@@ -359,13 +370,24 @@ export class SdrAudioEngine {
       this.notchFilter.frequency.setTargetAtTime(300 + (next.notchPct / 100) * 2500, now, 0.03);
     }
 
+    const rxProfile = computeAntennaPropagationRxProfile({
+      noiseFloorDbm: next.noiseFloorDbm,
+      antennaNoiseRejectionDb: next.antennaNoiseRejectionDb ?? 0,
+      antennaBandResonant: next.antennaBandResonant ?? true,
+      swr: next.antennaSwr ?? 1.2,
+      antennaForwardGainDbi: next.antennaForwardGainDbi ?? 2.0,
+      kIndex: next.kIndex ?? 2,
+      auroraActive: next.auroraActive ?? false,
+      propagationRating: next.propagationRating ?? 'Good',
+      sporadicE: next.sporadicE ?? false,
+    });
+
     const rfScale = 0.25 + (next.rfGainPct / 100) * 1.1;
     const nrAttenuation = 1 - (next.noiseReductionPct / 100) * 0.8;
-    const bandNoiseScale = Math.max(0.7, Math.min(1.55, 1 + (next.noiseFloorDbm + 118) / 30));
     const modeHissBoost = next.mode === 'FM' ? 1.35 : next.mode === 'CW' ? 0.75 : 0.95;
     const agcDuck = next.bestSignalInPassband && next.bestSignalSnrDb > 10 ? 0.48 : 1.0;
     const targetNoise = powered
-      ? 0.16 * rfScale * nrAttenuation * bandNoiseScale * modeHissBoost * agcDuck
+      ? 0.16 * rfScale * nrAttenuation * rxProfile.qrnNoiseScale * modeHissBoost * agcDuck
       : 0;
     this.noiseGain.gain.setTargetAtTime(targetNoise, now, 0.05);
 
@@ -375,7 +397,7 @@ export class SdrAudioEngine {
     }
     if (this.impulseGain) {
       const targetImpulse = powered
-        ? 0.2 * rfScale * bandNoiseScale * agcDuck * nbParams.impulseAttenuation
+        ? 0.2 * rfScale * rxProfile.qrnImpulseScale * agcDuck * nbParams.impulseAttenuation
         : 0;
       this.impulseGain.gain.setTargetAtTime(targetImpulse, now, 0.03);
     }
@@ -387,6 +409,17 @@ export class SdrAudioEngine {
       this.currentParams.mode,
       this.currentParams.filterWidthKhz
     );
+    const rxProfile = computeAntennaPropagationRxProfile({
+      noiseFloorDbm: this.currentParams.noiseFloorDbm,
+      antennaNoiseRejectionDb: this.currentParams.antennaNoiseRejectionDb ?? 0,
+      antennaBandResonant: this.currentParams.antennaBandResonant ?? true,
+      swr: this.currentParams.antennaSwr ?? 1.2,
+      antennaForwardGainDbi: this.currentParams.antennaForwardGainDbi ?? 2.0,
+      kIndex: this.currentParams.kIndex ?? 2,
+      auroraActive: this.currentParams.auroraActive ?? false,
+      propagationRating: this.currentParams.propagationRating ?? 'Good',
+      sporadicE: this.currentParams.sporadicE ?? false,
+    });
     return {
       hasContext: Boolean(this.ctx),
       contextState: this.ctx?.state ?? 'uninitialized',
@@ -396,6 +429,14 @@ export class SdrAudioEngine {
       sidetoneGain: this.sidetoneGain?.gain.value ?? 0,
       noiseGain: this.noiseGain?.gain.value ?? 0,
       impulseGain: this.impulseGain?.gain.value ?? 0,
+      effectiveNoiseFloorDbm: rxProfile.effectiveNoiseFloorDbm,
+      rxSensitivityGain: rxProfile.rxSensitivityGain,
+      rxMismatchAttenuation: rxProfile.rxMismatchAttenuation,
+      txAudioDrive: this.currentParams.txAudioDrive ?? 1.0,
+      sidetoneGainScale: this.currentParams.sidetoneGainScale ?? 1.0,
+      antennaSwr: this.currentParams.antennaSwr ?? 1.2,
+      antennaBandResonant: this.currentParams.antennaBandResonant ?? true,
+      propagationRating: this.currentParams.propagationRating ?? 'Good',
       rxHighpassHz: voiceParams.highpassHz,
       rxLowpassHz: voiceParams.lowpassHz,
       rxPresenceGainDb: voiceParams.presenceGainDb,
@@ -495,7 +536,8 @@ export class SdrAudioEngine {
           input,
           ctx.sampleRate,
           this.currentParams.compressionPct ?? 5,
-          targetRate
+          targetRate,
+          this.currentParams.txAudioDrive ?? 1.0
         );
         this.onMicLevel?.(processed.db, processed.alcPct);
 
@@ -558,6 +600,7 @@ export class SdrAudioEngine {
     auroraFlutter: number;
     freqOffsetHz: number;
     inPassband: boolean;
+    rxSensitivityGain?: number;
   }) {
     if (
       !this.currentParams.audioEnabled ||
@@ -578,7 +621,21 @@ export class SdrAudioEngine {
     const int16 = new Int16Array(bytes.buffer);
     if (int16.length === 0) return;
 
-    const float32 = normalizeIncomingRxVoipFrame(int16, params.snrDb, params.auroraFlutter);
+    const rxScale =
+      params.rxSensitivityGain ??
+      computeAntennaPropagationRxProfile({
+        noiseFloorDbm: this.currentParams.noiseFloorDbm,
+        antennaNoiseRejectionDb: this.currentParams.antennaNoiseRejectionDb ?? 0,
+        antennaBandResonant: this.currentParams.antennaBandResonant ?? true,
+        swr: this.currentParams.antennaSwr ?? 1.2,
+        antennaForwardGainDbi: this.currentParams.antennaForwardGainDbi ?? 2.0,
+        kIndex: this.currentParams.kIndex ?? 2,
+        auroraActive: this.currentParams.auroraActive ?? false,
+        propagationRating: this.currentParams.propagationRating ?? 'Good',
+        sporadicE: this.currentParams.sporadicE ?? false,
+      }).rxSensitivityGain;
+
+    const float32 = normalizeIncomingRxVoipFrame(int16, params.snrDb, params.auroraFlutter, rxScale);
     const nbResult = applyNoiseBlankerBuffer(float32, this.currentParams.noiseBlankerPct);
     const buffer = ctx.createBuffer(1, nbResult.output.length, params.sampleRate || 16000);
     buffer.getChannelData(0).set(nbResult.output);
@@ -1140,7 +1197,7 @@ export class SdrAudioEngine {
     rttyConfig: Partial<RttyCodecConfig> = {},
     callsign = 'DX'
   ) {
-    if (mode !== 'CW' && mode !== 'RTTY' && mode !== 'SSTV' && mode !== 'FT8') {
+    if (mode !== 'CW' && mode !== 'RTTY' && mode !== 'SSTV' && mode !== 'FT8' && mode !== 'DIGITAL') {
       return;
     }
 

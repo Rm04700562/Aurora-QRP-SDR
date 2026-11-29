@@ -9,27 +9,54 @@ export interface HrCountrySpec {
   code: string;
   name: string;
   division: string;
+  cqZone: number;
+  ituZone: number;
   defaultQth: QthLocation;
 }
 
 export const HR_COUNTRY_LIST: HrCountrySpec[] = [
-  { code: 'GB', name: 'United Kingdom', division: '26', defaultQth: { lat: 51.5072, lon: -0.1276, grid: 'IO91' } },
-  { code: 'ZA', name: 'South Africa', division: '44', defaultQth: { lat: -33.9249, lon: 18.4241, grid: 'JF96' } },
-  { code: 'US', name: 'United States', division: '2', defaultQth: { lat: 40.7128, lon: -73.98, grid: 'FN30' } },
-  { code: 'CA', name: 'Canada', division: '9', defaultQth: { lat: 45.4215, lon: -75.6972, grid: 'FN25' } },
-  { code: 'DE', name: 'Germany', division: '13', defaultQth: { lat: 50.1109, lon: 8.6821, grid: 'JO40' } },
-  { code: 'FR', name: 'France', division: '14', defaultQth: { lat: 48.8566, lon: 2.3522, grid: 'JN18' } },
-  { code: 'IT', name: 'Italy', division: '1', defaultQth: { lat: 41.9028, lon: 12.4964, grid: 'JN61' } },
-  { code: 'ES', name: 'Spain', division: '30', defaultQth: { lat: 40.4168, lon: -3.7038, grid: 'IN80' } },
-  { code: 'PT', name: 'Portugal', division: '31', defaultQth: { lat: 38.7223, lon: -9.1393, grid: 'IM58' } },
-  { code: 'NL', name: 'Netherlands', division: '19', defaultQth: { lat: 52.3676, lon: 4.9041, grid: 'JO22' } },
-  { code: 'BE', name: 'Belgium', division: '16', defaultQth: { lat: 50.8503, lon: 4.3517, grid: 'JO20' } },
-  { code: 'IE', name: 'Ireland', division: '29', defaultQth: { lat: 53.3498, lon: -6.2603, grid: 'IO63' } },
-  { code: 'SE', name: 'Sweden', division: '21', defaultQth: { lat: 59.3293, lon: 18.0686, grid: 'JO99' } },
-  { code: 'JP', name: 'Japan', division: '25', defaultQth: { lat: 35.6762, lon: 139.6503, grid: 'PM95' } },
-  { code: 'AU', name: 'Australia', division: '43', defaultQth: { lat: -33.8688, lon: 151.2093, grid: 'QF56' } },
-  { code: 'NZ', name: 'New Zealand', division: '41', defaultQth: { lat: -36.8485, lon: 174.7633, grid: 'RF73' } },
-  { code: 'BR', name: 'Brazil', division: '3', defaultQth: { lat: -23.5505, lon: -46.6333, grid: 'GG66' } },
+  { code: 'GB', name: 'United Kingdom', division: '26', cqZone: 14, ituZone: 27, defaultQth: { lat: 51.5072, lon: -0.1276, grid: 'IO91' } },
+  { code: 'ZA', name: 'South Africa', division: '44', cqZone: 38, ituZone: 57, defaultQth: { lat: -33.9249, lon: 18.4241, grid: 'JF96' } },
+  { code: 'US', name: 'United States', division: '2', cqZone: 5, ituZone: 8, defaultQth: { lat: 40.7128, lon: -73.98, grid: 'FN30' } },
+  { code: 'CA', name: 'Canada', division: '9', cqZone: 5, ituZone: 9, defaultQth: { lat: 45.4215, lon: -75.6972, grid: 'FN25' } },
+  { code: 'DE', name: 'Germany', division: '13', cqZone: 14, ituZone: 28, defaultQth: { lat: 50.1109, lon: 8.6821, grid: 'JO40' } },
+  { code: 'FR', name: 'France', division: '14', cqZone: 14, ituZone: 27, defaultQth: { lat: 48.8566, lon: 2.3522, grid: 'JN18' } },
+  { code: 'IT', name: 'Italy', division: '1', cqZone: 15, ituZone: 28, defaultQth: { lat: 41.9028, lon: 12.4964, grid: 'JN61' } },
+  { code: 'ES', name: 'Spain', division: '30', cqZone: 14, ituZone: 37, defaultQth: { lat: 40.4168, lon: -3.7038, grid: 'IN80' } },
+  { code: 'PT', name: 'Portugal', division: '31', cqZone: 14, ituZone: 37, defaultQth: { lat: 38.7223, lon: -9.1393, grid: 'IM58' } },
+  { code: 'NL', name: 'Netherlands', division: '19', cqZone: 14, ituZone: 27, defaultQth: { lat: 52.3676, lon: 4.9041, grid: 'JO22' } },
+  { code: 'BE', name: 'Belgium', division: '16', cqZone: 14, ituZone: 27, defaultQth: { lat: 50.8503, lon: 4.3517, grid: 'JO20' } },
+  { code: 'IE', name: 'Ireland', division: '29', cqZone: 14, ituZone: 27, defaultQth: { lat: 53.3498, lon: -6.2603, grid: 'IO63' } },
+  { code: 'SE', name: 'Sweden', division: '21', cqZone: 14, ituZone: 18, defaultQth: { lat: 59.3293, lon: 18.0686, grid: 'JO99' } },
+  { code: 'NO', name: 'Norway', division: '20', cqZone: 14, ituZone: 18, defaultQth: { lat: 59.9139, lon: 10.7522, grid: 'JO59' } },
+  { code: 'FI', name: 'Finland', division: '56', cqZone: 15, ituZone: 18, defaultQth: { lat: 60.1699, lon: 24.9384, grid: 'KP20' } },
+  { code: 'DK', name: 'Denmark', division: '47', cqZone: 14, ituZone: 18, defaultQth: { lat: 55.6761, lon: 12.5683, grid: 'JO65' } },
+  { code: 'CH', name: 'Switzerland', division: '15', cqZone: 14, ituZone: 28, defaultQth: { lat: 47.3769, lon: 8.5417, grid: 'JN47' } },
+  { code: 'AT', name: 'Austria', division: '35', cqZone: 15, ituZone: 28, defaultQth: { lat: 48.2082, lon: 16.3738, grid: 'JN88' } },
+  { code: 'PL', name: 'Poland', division: '161', cqZone: 15, ituZone: 28, defaultQth: { lat: 52.2297, lon: 21.0122, grid: 'KO02' } },
+  { code: 'CZ', name: 'Czechia', division: '329', cqZone: 15, ituZone: 28, defaultQth: { lat: 50.0755, lon: 14.4378, grid: 'JO70' } },
+  { code: 'GR', name: 'Greece', division: '18', cqZone: 20, ituZone: 28, defaultQth: { lat: 37.9838, lon: 23.7275, grid: 'KM17' } },
+  { code: 'RU', name: 'Russia', division: '50', cqZone: 16, ituZone: 29, defaultQth: { lat: 55.7558, lon: 37.6173, grid: 'KO85' } },
+  { code: 'UA', name: 'Ukraine', division: '315', cqZone: 16, ituZone: 29, defaultQth: { lat: 50.4501, lon: 30.5234, grid: 'KO50' } },
+  { code: 'JP', name: 'Japan', division: '25', cqZone: 25, ituZone: 45, defaultQth: { lat: 35.6762, lon: 139.6503, grid: 'PM95' } },
+  { code: 'AU', name: 'Australia', division: '43', cqZone: 30, ituZone: 59, defaultQth: { lat: -33.8688, lon: 151.2093, grid: 'QF56' } },
+  { code: 'NZ', name: 'New Zealand', division: '41', cqZone: 32, ituZone: 60, defaultQth: { lat: -36.8485, lon: 174.7633, grid: 'RF73' } },
+  { code: 'BR', name: 'Brazil', division: '3', cqZone: 11, ituZone: 15, defaultQth: { lat: -23.5505, lon: -46.6333, grid: 'GG66' } },
+  { code: 'AR', name: 'Argentina', division: '4', cqZone: 13, ituZone: 14, defaultQth: { lat: -34.6037, lon: -58.3816, grid: 'GF05' } },
+  { code: 'CL', name: 'Chile', division: '32', cqZone: 12, ituZone: 14, defaultQth: { lat: -33.4489, lon: -70.6693, grid: 'FF46' } },
+  { code: 'MX', name: 'Mexico', division: '10', cqZone: 6, ituZone: 10, defaultQth: { lat: 19.4326, lon: -99.1332, grid: 'EK09' } },
+  { code: 'CN', name: 'China', division: '203', cqZone: 24, ituZone: 44, defaultQth: { lat: 39.9042, lon: 116.4074, grid: 'OM89' } },
+  { code: 'TW', name: 'Taiwan', division: '155', cqZone: 24, ituZone: 44, defaultQth: { lat: 25.033, lon: 121.5654, grid: 'PL05' } },
+  { code: 'KR', name: 'South Korea', division: '100', cqZone: 25, ituZone: 44, defaultQth: { lat: 37.5665, lon: 126.978, grid: 'PM37' } },
+  { code: 'IN', name: 'India', division: '57', cqZone: 22, ituZone: 41, defaultQth: { lat: 28.6139, lon: 77.209, grid: 'ML88' } },
+  { code: 'IL', name: 'Israel', division: '97', cqZone: 20, ituZone: 39, defaultQth: { lat: 32.0853, lon: 34.7818, grid: 'KM72' } },
+  { code: 'NA', name: 'Namibia', division: '74', cqZone: 38, ituZone: 57, defaultQth: { lat: -22.5609, lon: 17.0658, grid: 'JG87' } },
+  { code: 'BW', name: 'Botswana', division: '105', cqZone: 38, ituZone: 57, defaultQth: { lat: -24.6282, lon: 25.9231, grid: 'KG25' } },
+  { code: 'ZW', name: 'Zimbabwe', division: '85', cqZone: 38, ituZone: 53, defaultQth: { lat: -17.8252, lon: 31.0335, grid: 'KH52' } },
+  { code: 'KE', name: 'Kenya', division: '187', cqZone: 37, ituZone: 48, defaultQth: { lat: -1.2921, lon: 36.8219, grid: 'KI88' } },
+  { code: 'NG', name: 'Nigeria', division: '89', cqZone: 35, ituZone: 46, defaultQth: { lat: 6.5244, lon: 3.3792, grid: 'JJ16' } },
+  { code: 'EG', name: 'Egypt', division: '117', cqZone: 34, ituZone: 38, defaultQth: { lat: 30.0444, lon: 31.2357, grid: 'KM50' } },
+  { code: 'MA', name: 'Morocco', division: '76', cqZone: 33, ituZone: 37, defaultQth: { lat: 33.5731, lon: -7.5898, grid: 'IM63' } },
 ];
 
 export function getHrCountrySpec(countryCode: string): HrCountrySpec {
@@ -48,6 +75,13 @@ export function detectCountryFromTimeZone(tz: string): string {
   const lower = tz.toLowerCase();
   if (lower.includes('london') || lower.includes('belfast') || lower.includes('jersey')) return 'GB';
   if (lower.includes('johannesburg') || lower.includes('cape_town') || lower.includes('africa/maseru')) return 'ZA';
+  if (lower.includes('windhoek')) return 'NA';
+  if (lower.includes('gaborone')) return 'BW';
+  if (lower.includes('harare')) return 'ZW';
+  if (lower.includes('nairobi')) return 'KE';
+  if (lower.includes('lagos')) return 'NG';
+  if (lower.includes('cairo')) return 'EG';
+  if (lower.includes('casablanca')) return 'MA';
   if (lower.includes('berlin') || lower.includes('busingen')) return 'DE';
   if (lower.includes('paris')) return 'FR';
   if (lower.includes('rome')) return 'IT';
@@ -57,19 +91,37 @@ export function detectCountryFromTimeZone(tz: string): string {
   if (lower.includes('brussels')) return 'BE';
   if (lower.includes('dublin')) return 'IE';
   if (lower.includes('stockholm')) return 'SE';
+  if (lower.includes('oslo')) return 'NO';
+  if (lower.includes('helsinki')) return 'FI';
+  if (lower.includes('copenhagen')) return 'DK';
+  if (lower.includes('zurich')) return 'CH';
+  if (lower.includes('vienna')) return 'AT';
+  if (lower.includes('warsaw')) return 'PL';
+  if (lower.includes('prague')) return 'CZ';
+  if (lower.includes('athens')) return 'GR';
+  if (lower.includes('moscow')) return 'RU';
+  if (lower.includes('kyiv') || lower.includes('kiev')) return 'UA';
   if (lower.includes('tokyo')) return 'JP';
-  if (lower.includes('sydney') || lower.includes('melbourne') || lower.includes('perth')) return 'AU';
+  if (lower.includes('sydney') || lower.includes('melbourne') || lower.includes('perth') || lower.includes('brisbane') || lower.includes('adelaide')) return 'AU';
   if (lower.includes('auckland')) return 'NZ';
   if (lower.includes('sao_paulo')) return 'BR';
-  if (lower.includes('toronto') || lower.includes('vancouver') || lower.includes('halifax')) return 'CA';
-  if (lower.includes('america/new_york') || lower.includes('chicago') || lower.includes('los_angeles') || lower.includes('denver')) return 'US';
+  if (lower.includes('buenos_aires')) return 'AR';
+  if (lower.includes('santiago')) return 'CL';
+  if (lower.includes('mexico_city')) return 'MX';
+  if (lower.includes('shanghai') || lower.includes('beijing')) return 'CN';
+  if (lower.includes('taipei')) return 'TW';
+  if (lower.includes('seoul')) return 'KR';
+  if (lower.includes('kolkata') || lower.includes('calcutta')) return 'IN';
+  if (lower.includes('jerusalem') || lower.includes('tel_aviv')) return 'IL';
+  if (lower.includes('toronto') || lower.includes('vancouver') || lower.includes('halifax') || lower.includes('montreal') || lower.includes('winnipeg') || lower.includes('edmonton')) return 'CA';
+  if (lower.includes('america/new_york') || lower.includes('chicago') || lower.includes('los_angeles') || lower.includes('denver') || lower.includes('phoenix') || lower.includes('detroit') || lower.includes('anchorage') || lower.includes('honolulu')) return 'US';
   return 'GB';
 }
 
 export function isValidHamCallsign(callsign: string): boolean {
   const cleaned = callsign.trim().toUpperCase();
   // Standard ITU amateur radio format: 1-2 prefix chars (incl digits), 1 digit, 1-4 suffix letters (+ optional /P, /M, /QRP)
-  return /^[A-Z0-9]{1,3}[0-9][A-Z0-9]{1,4}(\/[A-Z0-9]{1,4})?$/.test(cleaned) && !/^\d+HR\d+$/.test(cleaned);
+  return /^[A-Z0-9]{1,3}[0-9][A-Z0-9]{1,4}(\/[A-Z0-9]{1,4})?$/.test(cleaned) && !/^\d+(HR|SWL)\d+$/.test(cleaned);
 }
 
 interface PrefixGridEntry {
@@ -79,218 +131,229 @@ interface PrefixGridEntry {
   grid: string;
   lat: number;
   lon: number;
+  cqZone?: number;
+  ituZone?: number;
+  divisionPrefix?: string;
 }
+
+const US_DISTRICT_BLOCKS: Record<string, { grid: string; lat: number; lon: number; cqZone: number; ituZone: number }> = {
+  '1': { grid: 'FN42', lat: 42.3601, lon: -71.0589, cqZone: 5, ituZone: 8 },
+  '2': { grid: 'FN30', lat: 40.7128, lon: -73.98, cqZone: 5, ituZone: 8 },
+  '3': { grid: 'FM19', lat: 39.2904, lon: -76.6122, cqZone: 5, ituZone: 8 },
+  '4': { grid: 'EM73', lat: 33.749, lon: -84.388, cqZone: 5, ituZone: 8 },
+  '5': { grid: 'EM12', lat: 32.7767, lon: -96.797, cqZone: 4, ituZone: 7 },
+  '6': { grid: 'CM87', lat: 37.7749, lon: -122.4194, cqZone: 3, ituZone: 6 },
+  '7': { grid: 'CN87', lat: 47.6062, lon: -122.3321, cqZone: 3, ituZone: 6 },
+  '8': { grid: 'EN81', lat: 41.4993, lon: -81.6944, cqZone: 4, ituZone: 8 },
+  '9': { grid: 'EN61', lat: 41.8781, lon: -87.6298, cqZone: 4, ituZone: 7 },
+  '0': { grid: 'DM79', lat: 39.7392, lon: -104.9903, cqZone: 4, ituZone: 7 },
+};
 
 // Accurate ITU amateur call-area and country Maidenhead grid mapping (longest prefix match wins)
 const CALLSIGN_PREFIX_ENTRIES: PrefixGridEntry[] = [
   // Exact notable club/beacon reference stations
-  { prefix: 'W1AW', countryCode: 'US', countryName: 'United States', grid: 'FN31', lat: 41.7148, lon: -72.7272 },
-  // South Africa (ZS/ZR/ZT/ZU call areas)
-  { prefix: 'ZS1', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZR1', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZT1', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZU1', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZS2', countryCode: 'ZA', countryName: 'South Africa', grid: 'KF26', lat: -33.9608, lon: 25.6022 },
-  { prefix: 'ZR2', countryCode: 'ZA', countryName: 'South Africa', grid: 'KF26', lat: -33.9608, lon: 25.6022 },
-  { prefix: 'ZU2', countryCode: 'ZA', countryName: 'South Africa', grid: 'KF26', lat: -33.9608, lon: 25.6022 },
-  { prefix: 'ZS3', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG21', lat: -28.7282, lon: 24.7499 },
-  { prefix: 'ZS4', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG30', lat: -29.0852, lon: 26.1596 },
-  { prefix: 'ZS5', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG50', lat: -29.8587, lon: 31.0218 },
-  { prefix: 'ZR5', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG50', lat: -29.8587, lon: 31.0218 },
-  { prefix: 'ZU5', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG50', lat: -29.8587, lon: 31.0218 },
-  { prefix: 'ZS6', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG43', lat: -26.2041, lon: 28.0473 },
-  { prefix: 'ZR6', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG43', lat: -26.2041, lon: 28.0473 },
-  { prefix: 'ZT6', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG43', lat: -26.2041, lon: 28.0473 },
-  { prefix: 'ZU6', countryCode: 'ZA', countryName: 'South Africa', grid: 'KG43', lat: -26.2041, lon: 28.0473 },
-  { prefix: 'ZS', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZR', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZT', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
-  { prefix: 'ZU', countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241 },
+  { prefix: 'W1AW', countryCode: 'US', countryName: 'United States', grid: 'FN31', lat: 41.7148, lon: -72.7272, cqZone: 5, ituZone: 8 },
+  // South Africa (ZS/ZR/ZT/ZU call areas 1..6)
+  ...(['ZS', 'ZR', 'ZT', 'ZU'] as const).flatMap((p) => [
+    { prefix: `${p}1`, countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241, cqZone: 38, ituZone: 57 },
+    { prefix: `${p}2`, countryCode: 'ZA', countryName: 'South Africa', grid: 'KF26', lat: -33.9608, lon: 25.6022, cqZone: 38, ituZone: 57 },
+    { prefix: `${p}3`, countryCode: 'ZA', countryName: 'South Africa', grid: 'KG21', lat: -28.7282, lon: 24.7499, cqZone: 38, ituZone: 57 },
+    { prefix: `${p}4`, countryCode: 'ZA', countryName: 'South Africa', grid: 'KG30', lat: -29.0852, lon: 26.1596, cqZone: 38, ituZone: 57 },
+    { prefix: `${p}5`, countryCode: 'ZA', countryName: 'South Africa', grid: 'KG50', lat: -29.8587, lon: 31.0218, cqZone: 38, ituZone: 57 },
+    { prefix: `${p}6`, countryCode: 'ZA', countryName: 'South Africa', grid: 'KG43', lat: -26.2041, lon: 28.0473, cqZone: 38, ituZone: 57 },
+    { prefix: p, countryCode: 'ZA', countryName: 'South Africa', grid: 'JF96', lat: -33.9249, lon: 18.4241, cqZone: 38, ituZone: 57 },
+  ]),
   // Southern & East Africa
-  { prefix: 'V5', countryCode: 'NA', countryName: 'Namibia', grid: 'JG87', lat: -22.5609, lon: 17.0658 },
-  { prefix: 'A2', countryCode: 'BW', countryName: 'Botswana', grid: 'KG25', lat: -24.6282, lon: 25.9231 },
-  { prefix: 'Z2', countryCode: 'ZW', countryName: 'Zimbabwe', grid: 'KH52', lat: -17.8252, lon: 31.0335 },
-  { prefix: '5Z', countryCode: 'KE', countryName: 'Kenya', grid: 'KI88', lat: -1.2921, lon: 36.8219 },
-  { prefix: '5N', countryCode: 'NG', countryName: 'Nigeria', grid: 'JJ16', lat: 6.5244, lon: 3.3792 },
-  { prefix: 'SU', countryCode: 'EG', countryName: 'Egypt', grid: 'KL50', lat: 30.0444, lon: 31.2357 },
-  { prefix: 'CN', countryCode: 'MA', countryName: 'Morocco', grid: 'IM63', lat: 33.5731, lon: -7.5898 },
+  { prefix: 'V5', countryCode: 'NA', countryName: 'Namibia', grid: 'JG87', lat: -22.5609, lon: 17.0658, cqZone: 38, ituZone: 57 },
+  { prefix: 'A2', countryCode: 'BW', countryName: 'Botswana', grid: 'KG25', lat: -24.6282, lon: 25.9231, cqZone: 38, ituZone: 57 },
+  { prefix: 'Z2', countryCode: 'ZW', countryName: 'Zimbabwe', grid: 'KH52', lat: -17.8252, lon: 31.0335, cqZone: 38, ituZone: 53 },
+  { prefix: '5Z', countryCode: 'KE', countryName: 'Kenya', grid: 'KI88', lat: -1.2921, lon: 36.8219, cqZone: 37, ituZone: 48 },
+  { prefix: '5N', countryCode: 'NG', countryName: 'Nigeria', grid: 'JJ16', lat: 6.5244, lon: 3.3792, cqZone: 35, ituZone: 46 },
+  { prefix: 'SU', countryCode: 'EG', countryName: 'Egypt', grid: 'KM50', lat: 30.0444, lon: 31.2357, cqZone: 34, ituZone: 38 },
+  { prefix: 'CN', countryCode: 'MA', countryName: 'Morocco', grid: 'IM63', lat: 33.5731, lon: -7.5898, cqZone: 33, ituZone: 37 },
   // United Kingdom & Crown Dependencies
-  { prefix: 'GM', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518 },
-  { prefix: 'MM', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518 },
-  { prefix: '2M', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518 },
-  { prefix: 'GW', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791 },
-  { prefix: 'MW', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791 },
-  { prefix: '2W', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791 },
-  { prefix: 'GI', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301 },
-  { prefix: 'MI', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301 },
-  { prefix: '2I', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301 },
-  { prefix: '2E', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276 },
-  { prefix: 'G', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276 },
-  { prefix: 'M', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276 },
+  { prefix: 'GM', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518, cqZone: 14, ituZone: 27, divisionPrefix: '108' },
+  { prefix: 'MM', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518, cqZone: 14, ituZone: 27, divisionPrefix: '108' },
+  { prefix: '2M', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO75', lat: 55.9533, lon: -4.2518, cqZone: 14, ituZone: 27, divisionPrefix: '108' },
+  { prefix: 'GW', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791, cqZone: 14, ituZone: 27, divisionPrefix: '163' },
+  { prefix: 'MW', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791, cqZone: 14, ituZone: 27, divisionPrefix: '163' },
+  { prefix: '2W', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO81', lat: 51.4816, lon: -3.1791, cqZone: 14, ituZone: 27, divisionPrefix: '163' },
+  { prefix: 'GI', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301, cqZone: 14, ituZone: 27, divisionPrefix: '68' },
+  { prefix: 'MI', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301, cqZone: 14, ituZone: 27, divisionPrefix: '68' },
+  { prefix: '2I', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.5973, lon: -5.9301, cqZone: 14, ituZone: 27, divisionPrefix: '68' },
+  { prefix: 'GD', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.15, lon: -4.48, cqZone: 14, ituZone: 27, divisionPrefix: '109' },
+  { prefix: 'MD', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.15, lon: -4.48, cqZone: 14, ituZone: 27, divisionPrefix: '109' },
+  { prefix: '2D', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO74', lat: 54.15, lon: -4.48, cqZone: 14, ituZone: 27, divisionPrefix: '109' },
+  { prefix: 'GJ', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IN89', lat: 49.21, lon: -2.13, cqZone: 14, ituZone: 27, divisionPrefix: '104' },
+  { prefix: 'MJ', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IN89', lat: 49.21, lon: -2.13, cqZone: 14, ituZone: 27, divisionPrefix: '104' },
+  { prefix: 'GU', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IN89', lat: 49.45, lon: -2.54, cqZone: 14, ituZone: 27, divisionPrefix: '115' },
+  { prefix: 'MU', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IN89', lat: 49.45, lon: -2.54, cqZone: 14, ituZone: 27, divisionPrefix: '115' },
+  { prefix: '2E', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276, cqZone: 14, ituZone: 27 },
+  { prefix: 'G', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276, cqZone: 14, ituZone: 27 },
+  { prefix: 'M', countryCode: 'GB', countryName: 'United Kingdom', grid: 'IO91', lat: 51.5072, lon: -0.1276, cqZone: 14, ituZone: 27 },
   // Ireland
-  { prefix: 'EI', countryCode: 'IE', countryName: 'Ireland', grid: 'IO63', lat: 53.3498, lon: -6.2603 },
-  { prefix: 'EJ', countryCode: 'IE', countryName: 'Ireland', grid: 'IO63', lat: 53.3498, lon: -6.2603 },
-  // United States call areas 0..9
-  ...(['W', 'K', 'N', 'AA', 'AB', 'AC', 'AD', 'AE', 'AF', 'AG', 'AI', 'AJ', 'AK', 'AL'] as const).flatMap(
-    (p) => [
-      { prefix: `${p}1`, countryCode: 'US', countryName: 'United States', grid: 'FN42', lat: 42.3601, lon: -71.0589 },
-      { prefix: `${p}2`, countryCode: 'US', countryName: 'United States', grid: 'FN30', lat: 40.7128, lon: -74.006 },
-      { prefix: `${p}3`, countryCode: 'US', countryName: 'United States', grid: 'FM19', lat: 39.2904, lon: -76.6122 },
-      { prefix: `${p}4`, countryCode: 'US', countryName: 'United States', grid: 'EM73', lat: 33.749, lon: -84.388 },
-      { prefix: `${p}5`, countryCode: 'US', countryName: 'United States', grid: 'EM12', lat: 32.7767, lon: -96.797 },
-      { prefix: `${p}6`, countryCode: 'US', countryName: 'United States', grid: 'CM87', lat: 37.7749, lon: -122.4194 },
-      { prefix: `${p}7`, countryCode: 'US', countryName: 'United States', grid: 'CN87', lat: 47.6062, lon: -122.3321 },
-      { prefix: `${p}8`, countryCode: 'US', countryName: 'United States', grid: 'EN81', lat: 41.4993, lon: -81.6944 },
-      { prefix: `${p}9`, countryCode: 'US', countryName: 'United States', grid: 'EN61', lat: 41.8781, lon: -87.6298 },
-      { prefix: `${p}0`, countryCode: 'US', countryName: 'United States', grid: 'DM79', lat: 39.7392, lon: -104.9903 },
-    ]
-  ),
-  { prefix: 'KH6', countryCode: 'US', countryName: 'United States', grid: 'BL11', lat: 21.3069, lon: -157.8583 },
-  { prefix: 'KL7', countryCode: 'US', countryName: 'United States', grid: 'BP51', lat: 61.2181, lon: -149.9003 },
+  { prefix: 'EI', countryCode: 'IE', countryName: 'Ireland', grid: 'IO63', lat: 53.3498, lon: -6.2603, cqZone: 14, ituZone: 27 },
+  { prefix: 'EJ', countryCode: 'IE', countryName: 'Ireland', grid: 'IO63', lat: 53.3498, lon: -6.2603, cqZone: 14, ituZone: 27 },
+  // United States call areas 0..9 + Hawaii / Alaska / Puerto Rico
+  { prefix: 'KH6', countryCode: 'US', countryName: 'United States', grid: 'BL11', lat: 21.3069, lon: -157.8583, cqZone: 31, ituZone: 61, divisionPrefix: '17' },
+  { prefix: 'NH6', countryCode: 'US', countryName: 'United States', grid: 'BL11', lat: 21.3069, lon: -157.8583, cqZone: 31, ituZone: 61, divisionPrefix: '17' },
+  { prefix: 'WH6', countryCode: 'US', countryName: 'United States', grid: 'BL11', lat: 21.3069, lon: -157.8583, cqZone: 31, ituZone: 61, divisionPrefix: '17' },
+  { prefix: 'AH6', countryCode: 'US', countryName: 'United States', grid: 'BL11', lat: 21.3069, lon: -157.8583, cqZone: 31, ituZone: 61, divisionPrefix: '17' },
+  { prefix: 'KL7', countryCode: 'US', countryName: 'United States', grid: 'BP51', lat: 61.2181, lon: -149.9003, cqZone: 1, ituZone: 1, divisionPrefix: '33' },
+  { prefix: 'NL7', countryCode: 'US', countryName: 'United States', grid: 'BP51', lat: 61.2181, lon: -149.9003, cqZone: 1, ituZone: 1, divisionPrefix: '33' },
+  { prefix: 'WL7', countryCode: 'US', countryName: 'United States', grid: 'BP51', lat: 61.2181, lon: -149.9003, cqZone: 1, ituZone: 1, divisionPrefix: '33' },
+  { prefix: 'AL7', countryCode: 'US', countryName: 'United States', grid: 'BP51', lat: 61.2181, lon: -149.9003, cqZone: 1, ituZone: 1, divisionPrefix: '33' },
+  { prefix: 'KP4', countryCode: 'US', countryName: 'United States', grid: 'FK68', lat: 18.4655, lon: -66.1057, cqZone: 8, ituZone: 11, divisionPrefix: '11' },
+  { prefix: 'NP4', countryCode: 'US', countryName: 'United States', grid: 'FK68', lat: 18.4655, lon: -66.1057, cqZone: 8, ituZone: 11, divisionPrefix: '11' },
+  { prefix: 'WP4', countryCode: 'US', countryName: 'United States', grid: 'FK68', lat: 18.4655, lon: -66.1057, cqZone: 8, ituZone: 11, divisionPrefix: '11' },
   // Canada call areas
-  { prefix: 'VE1', countryCode: 'CA', countryName: 'Canada', grid: 'FN84', lat: 44.6488, lon: -63.5752 },
-  { prefix: 'VA1', countryCode: 'CA', countryName: 'Canada', grid: 'FN84', lat: 44.6488, lon: -63.5752 },
-  { prefix: 'VE2', countryCode: 'CA', countryName: 'Canada', grid: 'FN35', lat: 45.5017, lon: -73.5673 },
-  { prefix: 'VA2', countryCode: 'CA', countryName: 'Canada', grid: 'FN35', lat: 45.5017, lon: -73.5673 },
-  { prefix: 'VE3', countryCode: 'CA', countryName: 'Canada', grid: 'FN03', lat: 43.6532, lon: -79.3832 },
-  { prefix: 'VA3', countryCode: 'CA', countryName: 'Canada', grid: 'FN03', lat: 43.6532, lon: -79.3832 },
-  { prefix: 'VE4', countryCode: 'CA', countryName: 'Canada', grid: 'EN19', lat: 49.8951, lon: -97.1384 },
-  { prefix: 'VE5', countryCode: 'CA', countryName: 'Canada', grid: 'DO70', lat: 50.4452, lon: -104.6189 },
-  { prefix: 'VE6', countryCode: 'CA', countryName: 'Canada', grid: 'DO21', lat: 51.0447, lon: -114.0719 },
-  { prefix: 'VE7', countryCode: 'CA', countryName: 'Canada', grid: 'CN89', lat: 49.2827, lon: -123.1207 },
-  { prefix: 'VA7', countryCode: 'CA', countryName: 'Canada', grid: 'CN89', lat: 49.2827, lon: -123.1207 },
-  { prefix: 'VE', countryCode: 'CA', countryName: 'Canada', grid: 'FN25', lat: 45.4215, lon: -75.6972 },
-  { prefix: 'VA', countryCode: 'CA', countryName: 'Canada', grid: 'FN25', lat: 45.4215, lon: -75.6972 },
-  { prefix: 'VO', countryCode: 'CA', countryName: 'Canada', grid: 'GN37', lat: 47.5615, lon: -52.7126 },
-  { prefix: 'VY', countryCode: 'CA', countryName: 'Canada', grid: 'FN86', lat: 46.2382, lon: -63.1311 },
+  ...(['VE', 'VA'] as const).flatMap((p) => [
+    { prefix: `${p}1`, countryCode: 'CA', countryName: 'Canada', grid: 'FN84', lat: 44.6488, lon: -63.5752, cqZone: 5, ituZone: 9 },
+    { prefix: `${p}2`, countryCode: 'CA', countryName: 'Canada', grid: 'FN35', lat: 45.5017, lon: -73.5673, cqZone: 5, ituZone: 9 },
+    { prefix: `${p}3`, countryCode: 'CA', countryName: 'Canada', grid: 'FN03', lat: 43.6532, lon: -79.3832, cqZone: 4, ituZone: 4 },
+    { prefix: `${p}4`, countryCode: 'CA', countryName: 'Canada', grid: 'EN19', lat: 49.8951, lon: -97.1384, cqZone: 4, ituZone: 3 },
+    { prefix: `${p}5`, countryCode: 'CA', countryName: 'Canada', grid: 'DO70', lat: 50.4452, lon: -104.6189, cqZone: 4, ituZone: 3 },
+    { prefix: `${p}6`, countryCode: 'CA', countryName: 'Canada', grid: 'DO21', lat: 51.0447, lon: -114.0719, cqZone: 4, ituZone: 2 },
+    { prefix: `${p}7`, countryCode: 'CA', countryName: 'Canada', grid: 'CN89', lat: 49.2827, lon: -123.1207, cqZone: 3, ituZone: 2 },
+    { prefix: `${p}8`, countryCode: 'CA', countryName: 'Canada', grid: 'DP22', lat: 62.454, lon: -114.3718, cqZone: 1, ituZone: 2 },
+    { prefix: `${p}9`, countryCode: 'CA', countryName: 'Canada', grid: 'FN66', lat: 45.9636, lon: -66.6431, cqZone: 5, ituZone: 9 },
+    { prefix: p, countryCode: 'CA', countryName: 'Canada', grid: 'FN25', lat: 45.4215, lon: -75.6972, cqZone: 5, ituZone: 9 },
+  ]),
+  { prefix: 'VO', countryCode: 'CA', countryName: 'Canada', grid: 'GN37', lat: 47.5615, lon: -52.7126, cqZone: 5, ituZone: 9 },
+  { prefix: 'VY1', countryCode: 'CA', countryName: 'Canada', grid: 'CP20', lat: 60.7212, lon: -135.0568, cqZone: 1, ituZone: 2 },
+  { prefix: 'VY', countryCode: 'CA', countryName: 'Canada', grid: 'FN86', lat: 46.2382, lon: -63.1311, cqZone: 5, ituZone: 9 },
   // Europe
-  { prefix: 'DL', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DA', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DB', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DC', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DD', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DF', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DG', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DH', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DJ', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DK', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DM', countryCode: 'DE', countryName: 'Germany', grid: 'JO62', lat: 52.52, lon: 13.405 },
-  { prefix: 'DN', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DO', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'DR', countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821 },
-  { prefix: 'F', countryCode: 'FR', countryName: 'France', grid: 'JN18', lat: 48.8566, lon: 2.3522 },
-  { prefix: 'TM', countryCode: 'FR', countryName: 'France', grid: 'JN18', lat: 48.8566, lon: 2.3522 },
-  { prefix: 'IK', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964 },
-  { prefix: 'IZ', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964 },
-  { prefix: 'IU', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964 },
-  { prefix: 'IW', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964 },
-  { prefix: 'I', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964 },
-  { prefix: 'EA8', countryCode: 'ES', countryName: 'Spain', grid: 'IL28', lat: 28.1235, lon: -15.4363 },
-  { prefix: 'EA', countryCode: 'ES', countryName: 'Spain', grid: 'IN80', lat: 40.4168, lon: -3.7038 },
-  { prefix: 'EB', countryCode: 'ES', countryName: 'Spain', grid: 'IN80', lat: 40.4168, lon: -3.7038 },
-  { prefix: 'EC', countryCode: 'ES', countryName: 'Spain', grid: 'IN80', lat: 40.4168, lon: -3.7038 },
-  { prefix: 'CT', countryCode: 'PT', countryName: 'Portugal', grid: 'IM58', lat: 38.7223, lon: -9.1393 },
-  { prefix: 'PA', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PB', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PC', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PD', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PE', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PH', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'PI', countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041 },
-  { prefix: 'ON', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517 },
-  { prefix: 'OO', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517 },
-  { prefix: 'OT', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517 },
-  { prefix: 'SM', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686 },
-  { prefix: 'SA', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686 },
-  { prefix: 'SK', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686 },
-  { prefix: 'LA', countryCode: 'NO', countryName: 'Norway', grid: 'JO59', lat: 59.9139, lon: 10.7522 },
-  { prefix: 'LB', countryCode: 'NO', countryName: 'Norway', grid: 'JO59', lat: 59.9139, lon: 10.7522 },
-  { prefix: 'OH', countryCode: 'FI', countryName: 'Finland', grid: 'KP20', lat: 60.1699, lon: 24.9384 },
-  { prefix: 'OZ', countryCode: 'DK', countryName: 'Denmark', grid: 'JO65', lat: 55.6761, lon: 12.5683 },
-  { prefix: 'HB9', countryCode: 'CH', countryName: 'Switzerland', grid: 'JN47', lat: 47.3769, lon: 8.5417 },
-  { prefix: 'HB3', countryCode: 'CH', countryName: 'Switzerland', grid: 'JN47', lat: 47.3769, lon: 8.5417 },
-  { prefix: 'OE', countryCode: 'AT', countryName: 'Austria', grid: 'JN88', lat: 48.2082, lon: 16.3738 },
-  { prefix: 'SP', countryCode: 'PL', countryName: 'Poland', grid: 'KO02', lat: 52.2297, lon: 21.0122 },
-  { prefix: 'SQ', countryCode: 'PL', countryName: 'Poland', grid: 'KO02', lat: 52.2297, lon: 21.0122 },
-  { prefix: 'OK', countryCode: 'CZ', countryName: 'Czechia', grid: 'JN79', lat: 50.0755, lon: 14.4378 },
-  { prefix: 'SV', countryCode: 'GR', countryName: 'Greece', grid: 'KM18', lat: 37.9838, lon: 23.7275 },
-  { prefix: 'UA', countryCode: 'RU', countryName: 'Russia', grid: 'KO85', lat: 55.7558, lon: 37.6173 },
-  { prefix: 'RA', countryCode: 'RU', countryName: 'Russia', grid: 'KO85', lat: 55.7558, lon: 37.6173 },
-  { prefix: 'UR', countryCode: 'UA', countryName: 'Ukraine', grid: 'KO50', lat: 50.4501, lon: 30.5234 },
+  { prefix: 'DM', countryCode: 'DE', countryName: 'Germany', grid: 'JO62', lat: 52.52, lon: 13.405, cqZone: 14, ituZone: 28 },
+  ...(['DA', 'DB', 'DC', 'DD', 'DE', 'DF', 'DG', 'DH', 'DJ', 'DK', 'DL', 'DN', 'DO', 'DP', 'DQ', 'DR'] as const).map((p) => ({
+    prefix: p, countryCode: 'DE', countryName: 'Germany', grid: 'JO40', lat: 50.1109, lon: 8.6821, cqZone: 14, ituZone: 28,
+  })),
+  { prefix: 'TK', countryCode: 'FR', countryName: 'France', grid: 'JN42', lat: 42.0396, lon: 9.0129, cqZone: 15, ituZone: 28 },
+  { prefix: 'F', countryCode: 'FR', countryName: 'France', grid: 'JN18', lat: 48.8566, lon: 2.3522, cqZone: 14, ituZone: 27 },
+  { prefix: 'TM', countryCode: 'FR', countryName: 'France', grid: 'JN18', lat: 48.8566, lon: 2.3522, cqZone: 14, ituZone: 27 },
+  { prefix: 'IT9', countryCode: 'IT', countryName: 'Italy', grid: 'JM67', lat: 37.5079, lon: 15.083, cqZone: 15, ituZone: 28 },
+  { prefix: 'IS0', countryCode: 'IT', countryName: 'Italy', grid: 'JN40', lat: 39.2238, lon: 9.1217, cqZone: 15, ituZone: 28 },
+  { prefix: 'IK', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964, cqZone: 15, ituZone: 28 },
+  { prefix: 'IZ', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964, cqZone: 15, ituZone: 28 },
+  { prefix: 'IU', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964, cqZone: 15, ituZone: 28 },
+  { prefix: 'IW', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964, cqZone: 15, ituZone: 28 },
+  { prefix: 'I', countryCode: 'IT', countryName: 'Italy', grid: 'JN61', lat: 41.9028, lon: 12.4964, cqZone: 15, ituZone: 28 },
+  { prefix: 'EA8', countryCode: 'ES', countryName: 'Spain', grid: 'IL28', lat: 28.1235, lon: -15.4363, cqZone: 33, ituZone: 36, divisionPrefix: '34' },
+  { prefix: 'EA6', countryCode: 'ES', countryName: 'Spain', grid: 'JM19', lat: 39.5696, lon: 2.6502, cqZone: 14, ituZone: 37, divisionPrefix: '49' },
+  ...(['EA', 'EB', 'EC', 'ED', 'EE', 'EF', 'EG', 'EH'] as const).map((p) => ({
+    prefix: p, countryCode: 'ES', countryName: 'Spain', grid: 'IN80', lat: 40.4168, lon: -3.7038, cqZone: 14, ituZone: 37,
+  })),
+  { prefix: 'CT', countryCode: 'PT', countryName: 'Portugal', grid: 'IM58', lat: 38.7223, lon: -9.1393, cqZone: 14, ituZone: 37 },
+  ...(['PA', 'PB', 'PC', 'PD', 'PE', 'PH', 'PI'] as const).map((p) => ({
+    prefix: p, countryCode: 'NL', countryName: 'Netherlands', grid: 'JO22', lat: 52.3676, lon: 4.9041, cqZone: 14, ituZone: 27,
+  })),
+  { prefix: 'ON', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517, cqZone: 14, ituZone: 27 },
+  { prefix: 'OO', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517, cqZone: 14, ituZone: 27 },
+  { prefix: 'OT', countryCode: 'BE', countryName: 'Belgium', grid: 'JO20', lat: 50.8503, lon: 4.3517, cqZone: 14, ituZone: 27 },
+  { prefix: 'SM', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686, cqZone: 14, ituZone: 18 },
+  { prefix: 'SA', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686, cqZone: 14, ituZone: 18 },
+  { prefix: 'SK', countryCode: 'SE', countryName: 'Sweden', grid: 'JO99', lat: 59.3293, lon: 18.0686, cqZone: 14, ituZone: 18 },
+  { prefix: 'LA', countryCode: 'NO', countryName: 'Norway', grid: 'JO59', lat: 59.9139, lon: 10.7522, cqZone: 14, ituZone: 18 },
+  { prefix: 'LB', countryCode: 'NO', countryName: 'Norway', grid: 'JO59', lat: 59.9139, lon: 10.7522, cqZone: 14, ituZone: 18 },
+  { prefix: 'OH', countryCode: 'FI', countryName: 'Finland', grid: 'KP20', lat: 60.1699, lon: 24.9384, cqZone: 15, ituZone: 18 },
+  { prefix: 'OZ', countryCode: 'DK', countryName: 'Denmark', grid: 'JO65', lat: 55.6761, lon: 12.5683, cqZone: 14, ituZone: 18 },
+  { prefix: 'HB9', countryCode: 'CH', countryName: 'Switzerland', grid: 'JN47', lat: 47.3769, lon: 8.5417, cqZone: 14, ituZone: 28 },
+  { prefix: 'HB3', countryCode: 'CH', countryName: 'Switzerland', grid: 'JN47', lat: 47.3769, lon: 8.5417, cqZone: 14, ituZone: 28 },
+  { prefix: 'OE', countryCode: 'AT', countryName: 'Austria', grid: 'JN88', lat: 48.2082, lon: 16.3738, cqZone: 15, ituZone: 28 },
+  { prefix: 'SP', countryCode: 'PL', countryName: 'Poland', grid: 'KO02', lat: 52.2297, lon: 21.0122, cqZone: 15, ituZone: 28 },
+  { prefix: 'SQ', countryCode: 'PL', countryName: 'Poland', grid: 'KO02', lat: 52.2297, lon: 21.0122, cqZone: 15, ituZone: 28 },
+  { prefix: 'OK', countryCode: 'CZ', countryName: 'Czechia', grid: 'JO70', lat: 50.0755, lon: 14.4378, cqZone: 15, ituZone: 28 },
+  { prefix: 'OL', countryCode: 'CZ', countryName: 'Czechia', grid: 'JO70', lat: 50.0755, lon: 14.4378, cqZone: 15, ituZone: 28 },
+  { prefix: 'SV', countryCode: 'GR', countryName: 'Greece', grid: 'KM17', lat: 37.9838, lon: 23.7275, cqZone: 20, ituZone: 28 },
+  { prefix: 'UA9', countryCode: 'RU', countryName: 'Russia', grid: 'MO06', lat: 56.8389, lon: 60.6057, cqZone: 17, ituZone: 30, divisionPrefix: '302' },
+  { prefix: 'RA9', countryCode: 'RU', countryName: 'Russia', grid: 'MO06', lat: 56.8389, lon: 60.6057, cqZone: 17, ituZone: 30, divisionPrefix: '302' },
+  { prefix: 'UA0', countryCode: 'RU', countryName: 'Russia', grid: 'PN53', lat: 43.1155, lon: 131.8855, cqZone: 19, ituZone: 34, divisionPrefix: '302' },
+  { prefix: 'RA0', countryCode: 'RU', countryName: 'Russia', grid: 'PN53', lat: 43.1155, lon: 131.8855, cqZone: 19, ituZone: 34, divisionPrefix: '302' },
+  { prefix: 'UA', countryCode: 'RU', countryName: 'Russia', grid: 'KO85', lat: 55.7558, lon: 37.6173, cqZone: 16, ituZone: 29 },
+  { prefix: 'RA', countryCode: 'RU', countryName: 'Russia', grid: 'KO85', lat: 55.7558, lon: 37.6173, cqZone: 16, ituZone: 29 },
+  { prefix: 'R', countryCode: 'RU', countryName: 'Russia', grid: 'KO85', lat: 55.7558, lon: 37.6173, cqZone: 16, ituZone: 29 },
+  { prefix: 'UR', countryCode: 'UA', countryName: 'Ukraine', grid: 'KO50', lat: 50.4501, lon: 30.5234, cqZone: 16, ituZone: 29 },
+  { prefix: 'UT', countryCode: 'UA', countryName: 'Ukraine', grid: 'KO50', lat: 50.4501, lon: 30.5234, cqZone: 16, ituZone: 29 },
+  { prefix: 'UX', countryCode: 'UA', countryName: 'Ukraine', grid: 'KO50', lat: 50.4501, lon: 30.5234, cqZone: 16, ituZone: 29 },
   // Asia-Pacific & Americas
-  { prefix: 'JA1', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JA3', countryCode: 'JP', countryName: 'Japan', grid: 'PM74', lat: 34.6937, lon: 135.5023 },
-  { prefix: 'JA6', countryCode: 'JP', countryName: 'Japan', grid: 'PM53', lat: 33.5902, lon: 130.4017 },
-  { prefix: 'JA8', countryCode: 'JP', countryName: 'Japan', grid: 'QN03', lat: 43.0618, lon: 141.3545 },
-  { prefix: 'JA', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JH', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JR', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JE', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JF', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JG', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JI', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JJ', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JK', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JL', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JM', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JN', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JO', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JP', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JQ', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'JS', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: '7J', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: '7K', countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503 },
-  { prefix: 'VK1', countryCode: 'AU', countryName: 'Australia', grid: 'QF44', lat: -35.2809, lon: 149.13 },
-  { prefix: 'VK2', countryCode: 'AU', countryName: 'Australia', grid: 'QF56', lat: -33.8688, lon: 151.2093 },
-  { prefix: 'VK3', countryCode: 'AU', countryName: 'Australia', grid: 'QF22', lat: -37.8136, lon: 144.9631 },
-  { prefix: 'VK4', countryCode: 'AU', countryName: 'Australia', grid: 'QG62', lat: -27.4698, lon: 153.0251 },
-  { prefix: 'VK5', countryCode: 'AU', countryName: 'Australia', grid: 'PF95', lat: -34.9285, lon: 138.6007 },
-  { prefix: 'VK6', countryCode: 'AU', countryName: 'Australia', grid: 'OF78', lat: -31.9505, lon: 115.8605 },
-  { prefix: 'VK7', countryCode: 'AU', countryName: 'Australia', grid: 'QE37', lat: -42.8821, lon: 147.3272 },
-  { prefix: 'VK', countryCode: 'AU', countryName: 'Australia', grid: 'QF56', lat: -33.8688, lon: 151.2093 },
-  { prefix: 'ZL1', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RF73', lat: -36.8485, lon: 174.7633 },
-  { prefix: 'ZL2', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE78', lat: -41.2865, lon: 174.7762 },
-  { prefix: 'ZL3', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE66', lat: -43.5321, lon: 172.6362 },
-  { prefix: 'ZL4', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE54', lat: -45.8788, lon: 170.5028 },
-  { prefix: 'ZL', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RF73', lat: -36.8485, lon: 174.7633 },
-  { prefix: 'PY1', countryCode: 'BR', countryName: 'Brazil', grid: 'GG87', lat: -22.9068, lon: -43.1729 },
-  { prefix: 'PY', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333 },
-  { prefix: 'PP', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333 },
-  { prefix: 'PU', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333 },
-  { prefix: 'LU', countryCode: 'AR', countryName: 'Argentina', grid: 'GF05', lat: -34.6037, lon: -58.3816 },
-  { prefix: 'CE', countryCode: 'CL', countryName: 'Chile', grid: 'FF46', lat: -33.4489, lon: -70.6693 },
-  { prefix: 'XE', countryCode: 'MX', countryName: 'Mexico', grid: 'EK09', lat: 19.4326, lon: -99.1332 },
-  { prefix: 'BY', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074 },
-  { prefix: 'BA', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074 },
-  { prefix: 'BD', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074 },
-  { prefix: 'BG', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074 },
-  { prefix: 'BH', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074 },
-  { prefix: 'BV', countryCode: 'TW', countryName: 'Taiwan', grid: 'PL05', lat: 25.033, lon: 121.5654 },
-  { prefix: 'HL', countryCode: 'KR', countryName: 'South Korea', grid: 'PM37', lat: 37.5665, lon: 126.978 },
-  { prefix: 'DS', countryCode: 'KR', countryName: 'South Korea', grid: 'PM37', lat: 37.5665, lon: 126.978 },
-  { prefix: 'VU', countryCode: 'IN', countryName: 'India', grid: 'ML88', lat: 28.6139, lon: 77.209 },
-  { prefix: '4X', countryCode: 'IL', countryName: 'Israel', grid: 'KM72', lat: 32.0853, lon: 34.7818 },
-  { prefix: '4Z', countryCode: 'IL', countryName: 'Israel', grid: 'KM72', lat: 32.0853, lon: 34.7818 },
+  ...(['JA', 'JH', 'JR'] as const).flatMap((p) => [
+    { prefix: `${p}1`, countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}2`, countryCode: 'JP', countryName: 'Japan', grid: 'PM85', lat: 35.1815, lon: 136.9066, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}3`, countryCode: 'JP', countryName: 'Japan', grid: 'PM74', lat: 34.6937, lon: 135.5023, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}4`, countryCode: 'JP', countryName: 'Japan', grid: 'PM64', lat: 34.3853, lon: 132.4553, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}5`, countryCode: 'JP', countryName: 'Japan', grid: 'PM63', lat: 33.8392, lon: 132.7657, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}6`, countryCode: 'JP', countryName: 'Japan', grid: 'PM53', lat: 33.5902, lon: 130.4017, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}7`, countryCode: 'JP', countryName: 'Japan', grid: 'QM08', lat: 38.2682, lon: 140.8694, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}8`, countryCode: 'JP', countryName: 'Japan', grid: 'QN03', lat: 43.0618, lon: 141.3545, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}9`, countryCode: 'JP', countryName: 'Japan', grid: 'PM86', lat: 36.5613, lon: 136.6562, cqZone: 25, ituZone: 45 },
+    { prefix: `${p}0`, countryCode: 'JP', countryName: 'Japan', grid: 'PM97', lat: 37.9161, lon: 139.0364, cqZone: 25, ituZone: 45 },
+  ]),
+  ...(['JA', 'JH', 'JR', 'JE', 'JF', 'JG', 'JI', 'JJ', 'JK', 'JL', 'JM', 'JN', 'JO', 'JP', 'JQ', 'JS', '7J', '7K'] as const).map((p) => ({
+    prefix: p, countryCode: 'JP', countryName: 'Japan', grid: 'PM95', lat: 35.6762, lon: 139.6503, cqZone: 25, ituZone: 45,
+  })),
+  { prefix: 'VK1', countryCode: 'AU', countryName: 'Australia', grid: 'QF44', lat: -35.2809, lon: 149.13, cqZone: 30, ituZone: 59 },
+  { prefix: 'VK2', countryCode: 'AU', countryName: 'Australia', grid: 'QF56', lat: -33.8688, lon: 151.2093, cqZone: 30, ituZone: 59 },
+  { prefix: 'VK3', countryCode: 'AU', countryName: 'Australia', grid: 'QF22', lat: -37.8136, lon: 144.9631, cqZone: 30, ituZone: 59 },
+  { prefix: 'VK4', countryCode: 'AU', countryName: 'Australia', grid: 'QG62', lat: -27.4698, lon: 153.0251, cqZone: 30, ituZone: 55 },
+  { prefix: 'VK5', countryCode: 'AU', countryName: 'Australia', grid: 'PF95', lat: -34.9285, lon: 138.6007, cqZone: 30, ituZone: 59 },
+  { prefix: 'VK6', countryCode: 'AU', countryName: 'Australia', grid: 'OF78', lat: -31.9505, lon: 115.8605, cqZone: 29, ituZone: 58 },
+  { prefix: 'VK7', countryCode: 'AU', countryName: 'Australia', grid: 'QE37', lat: -42.8821, lon: 147.3272, cqZone: 30, ituZone: 59 },
+  { prefix: 'VK8', countryCode: 'AU', countryName: 'Australia', grid: 'PH57', lat: -12.4634, lon: 130.8456, cqZone: 29, ituZone: 55 },
+  { prefix: 'VK', countryCode: 'AU', countryName: 'Australia', grid: 'QF56', lat: -33.8688, lon: 151.2093, cqZone: 30, ituZone: 59 },
+  { prefix: 'ZL1', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RF73', lat: -36.8485, lon: 174.7633, cqZone: 32, ituZone: 60 },
+  { prefix: 'ZL2', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE78', lat: -41.2865, lon: 174.7762, cqZone: 32, ituZone: 60 },
+  { prefix: 'ZL3', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE66', lat: -43.5321, lon: 172.6362, cqZone: 32, ituZone: 60 },
+  { prefix: 'ZL4', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RE54', lat: -45.8788, lon: 170.5028, cqZone: 32, ituZone: 60 },
+  { prefix: 'ZL', countryCode: 'NZ', countryName: 'New Zealand', grid: 'RF73', lat: -36.8485, lon: 174.7633, cqZone: 32, ituZone: 60 },
+  { prefix: 'PY1', countryCode: 'BR', countryName: 'Brazil', grid: 'GG87', lat: -22.9068, lon: -43.1729, cqZone: 11, ituZone: 15 },
+  { prefix: 'PY', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333, cqZone: 11, ituZone: 15 },
+  { prefix: 'PP', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333, cqZone: 11, ituZone: 15 },
+  { prefix: 'PU', countryCode: 'BR', countryName: 'Brazil', grid: 'GG66', lat: -23.5505, lon: -46.6333, cqZone: 11, ituZone: 15 },
+  { prefix: 'LU', countryCode: 'AR', countryName: 'Argentina', grid: 'GF05', lat: -34.6037, lon: -58.3816, cqZone: 13, ituZone: 14 },
+  { prefix: 'CE', countryCode: 'CL', countryName: 'Chile', grid: 'FF46', lat: -33.4489, lon: -70.6693, cqZone: 12, ituZone: 14 },
+  { prefix: 'XE', countryCode: 'MX', countryName: 'Mexico', grid: 'EK09', lat: 19.4326, lon: -99.1332, cqZone: 6, ituZone: 10 },
+  { prefix: 'BY', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074, cqZone: 24, ituZone: 44 },
+  { prefix: 'BA', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074, cqZone: 24, ituZone: 44 },
+  { prefix: 'BD', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074, cqZone: 24, ituZone: 44 },
+  { prefix: 'BG', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074, cqZone: 24, ituZone: 44 },
+  { prefix: 'BH', countryCode: 'CN', countryName: 'China', grid: 'OM89', lat: 39.9042, lon: 116.4074, cqZone: 24, ituZone: 44 },
+  { prefix: 'BV', countryCode: 'TW', countryName: 'Taiwan', grid: 'PL05', lat: 25.033, lon: 121.5654, cqZone: 24, ituZone: 44 },
+  { prefix: 'HL', countryCode: 'KR', countryName: 'South Korea', grid: 'PM37', lat: 37.5665, lon: 126.978, cqZone: 25, ituZone: 44 },
+  { prefix: 'DS', countryCode: 'KR', countryName: 'South Korea', grid: 'PM37', lat: 37.5665, lon: 126.978, cqZone: 25, ituZone: 44 },
+  { prefix: 'VU', countryCode: 'IN', countryName: 'India', grid: 'ML88', lat: 28.6139, lon: 77.209, cqZone: 22, ituZone: 41 },
+  { prefix: '4X', countryCode: 'IL', countryName: 'Israel', grid: 'KM72', lat: 32.0853, lon: 34.7818, cqZone: 20, ituZone: 39 },
+  { prefix: '4Z', countryCode: 'IL', countryName: 'Israel', grid: 'KM72', lat: 32.0853, lon: 34.7818, cqZone: 20, ituZone: 39 },
 ].sort((a, b) => b.prefix.length - a.prefix.length);
 
-export function resolvePrefixCountryInfo(callsign: string): {
+export interface CallsignPrefixGeoInfo {
   countryCode: string;
   countryName: string;
+  divisionPrefix: string;
+  cqZone: number;
+  ituZone: number;
+  callArea?: string;
+  operatorType: 'HR' | 'HAM';
   qth: QthLocation;
-} | null {
+}
+
+export function resolvePrefixCountryInfo(callsign: string): CallsignPrefixGeoInfo | null {
   const cleaned = callsign.trim().toUpperCase().replace(/[^A-Z0-9/]/g, '');
   if (!cleaned) return null;
   const base = cleaned.split('/')[0];
 
-  // Match HR division call signs (e.g. 26HR001 -> GB IO91, 44HR001 -> ZA JF96)
-  const hrMatch = /^(\d{1,3})HR\d+/.exec(base);
+  // Match non-ham HR & provisional SWL division call signs (e.g. 26HR001, 44HR001, 26SWL452)
+  const hrMatch = /^(\d{1,3})(?:HR|SWL)\d+$/.exec(base);
   if (hrMatch) {
-    const div = hrMatch[1];
+    const div = String(Number(hrMatch[1]));
     const spec = HR_COUNTRY_LIST.find((c) => c.division === div);
     if (spec) {
       return {
         countryCode: spec.code,
         countryName: spec.name,
+        divisionPrefix: spec.division,
+        cqZone: spec.cqZone,
+        ituZone: spec.ituZone,
+        callArea: spec.division,
+        operatorType: 'HR',
         qth: { ...spec.defaultQth },
       };
     }
@@ -298,9 +361,16 @@ export function resolvePrefixCountryInfo(callsign: string): {
 
   for (const entry of CALLSIGN_PREFIX_ENTRIES) {
     if (base.startsWith(entry.prefix)) {
+      const countrySpec = getHrCountrySpec(entry.countryCode);
+      const areaMatch = /^\D*(\d)/.exec(base);
       return {
         countryCode: entry.countryCode,
         countryName: entry.countryName,
+        divisionPrefix: entry.divisionPrefix ?? countrySpec.division,
+        cqZone: entry.cqZone ?? countrySpec.cqZone,
+        ituZone: entry.ituZone ?? countrySpec.ituZone,
+        callArea: areaMatch?.[1],
+        operatorType: 'HAM',
         qth: {
           lat: entry.lat,
           lon: entry.lon,
@@ -308,6 +378,28 @@ export function resolvePrefixCountryInfo(callsign: string): {
         },
       };
     }
+  }
+
+  // Match full FCC United States ham prefix blocks (W/K/N 1-2 letters + call district 0..9, A[A-L]0..9)
+  const usMatch = /^(?:[WKN][A-Z]?|A[A-L])([0-9])[A-Z]{1,4}$/.exec(base);
+  if (usMatch) {
+    const district = usMatch[1];
+    const block = US_DISTRICT_BLOCKS[district] ?? US_DISTRICT_BLOCKS['2'];
+    const usSpec = getHrCountrySpec('US');
+    return {
+      countryCode: usSpec.code,
+      countryName: usSpec.name,
+      divisionPrefix: usSpec.division,
+      cqZone: block.cqZone,
+      ituZone: block.ituZone,
+      callArea: district,
+      operatorType: 'HAM',
+      qth: {
+        lat: block.lat,
+        lon: block.lon,
+        grid: maidenheadFromLatLon(block.lat, block.lon),
+      },
+    };
   }
 
   return null;
@@ -337,6 +429,20 @@ export function resolveGridForCallsign(
   }
 
   return resolvePrefixCountryInfo(cleaned)?.qth.grid ?? '';
+}
+
+export const DX_CLUSTER_SPOT_TTL_MS = 30 * 60 * 1000;
+
+export function pruneExpiredClusterSpots<T extends { createdAt?: number }>(
+  spots: readonly T[],
+  nowMs = Date.now(),
+  ttlMs = DX_CLUSTER_SPOT_TTL_MS
+): T[] {
+  return spots.filter((spot) => {
+    if (typeof spot.createdAt !== 'number' || !Number.isFinite(spot.createdAt)) return false;
+    const ageMs = nowMs - spot.createdAt;
+    return ageMs >= -60_000 && ageMs < ttlMs;
+  });
 }
 
 // ---------------------------------------------------------------------------

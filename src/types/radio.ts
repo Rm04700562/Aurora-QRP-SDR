@@ -176,6 +176,8 @@ export interface CallsignRecord {
   countryCode: string;
   countryName: string;
   divisionPrefix?: string;
+  cqZone?: number;
+  ituZone?: number;
   operatorName: string;
   grid: string;
   createdAt: string;

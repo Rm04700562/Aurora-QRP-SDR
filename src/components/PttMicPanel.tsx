@@ -17,7 +17,7 @@ interface PttMicPanelProps {
   onTogglePttLatch: () => void;
 }
 
-const DIGITAL_TONE_MODES: RadioMode[] = ['CW', 'RTTY', 'SSTV', 'FT8'];
+const DIGITAL_TONE_MODES: RadioMode[] = ['CW', 'RTTY', 'SSTV', 'FT8', 'DIGITAL'];
 
 export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   mode,

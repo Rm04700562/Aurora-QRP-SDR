@@ -273,9 +273,12 @@ export const CallsignRegistryModal: React.FC<CallsignRegistryModalProps> = ({
                 </p>
               </div>
               <div className="px-2.5 py-1 rounded border border-amber-400/40 bg-amber-500/10 text-center shrink-0">
-                <div className="text-[9px] text-amber-300 uppercase">Prefix Format</div>
+                <div className="text-[9px] text-amber-300 uppercase">Block / Prefix</div>
                 <div className="font-mono-tabular text-sm font-bold text-amber-200">
                   {selectedCountry.division}HR001+
+                </div>
+                <div className="text-[9px] font-mono-tabular text-slate-300">
+                  Div {selectedCountry.division} · CQ {selectedCountry.cqZone} · ITU {selectedCountry.ituZone}
                 </div>
               </div>
             </div>
@@ -409,16 +412,33 @@ export const CallsignRegistryModal: React.FC<CallsignRegistryModalProps> = ({
               </div>
             </div>
 
-            <div className="flex justify-end pt-1">
-              <button
-                type="submit"
-                disabled={submitting || isCallsignPermanent}
-                data-testid="register-ham-callsign-button"
-                className="px-4 py-1.5 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-display font-bold text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isCallsignPermanent ? 'Assigned' : submitting ? 'Registering...' : 'Register Call Sign'}
-              </button>
-            </div>
+            {(() => {
+              const hamInfo = resolvePrefixCountryInfo(hamCallInput);
+              const fallbackSpec = getHrCountrySpec(countryCode);
+              const div = hamInfo?.divisionPrefix ?? fallbackSpec.division;
+              const cq = hamInfo?.cqZone ?? fallbackSpec.cqZone;
+              const itu = hamInfo?.ituZone ?? fallbackSpec.ituZone;
+              const area = hamInfo?.callArea ? ` · Area ${hamInfo.callArea}` : '';
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span
+                    data-testid="ham-geo-block-preview"
+                    className="text-[11px] font-mono-tabular text-slate-400 flex items-center gap-1"
+                  >
+                    <Globe2 className="w-3.5 h-3.5 text-sky-400" />
+                    Block/Div {div}{area} · CQ {cq} · ITU {itu} · Grid {gridInput || fallbackSpec.defaultQth.grid}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={submitting || isCallsignPermanent}
+                    data-testid="register-ham-callsign-button"
+                    className="px-4 py-1.5 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-display font-bold text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isCallsignPermanent ? 'Assigned' : submitting ? 'Registering...' : 'Register Call Sign'}
+                  </button>
+                </div>
+              );
+            })()}
           </form>
         )}
 
@@ -449,7 +469,11 @@ export const CallsignRegistryModal: React.FC<CallsignRegistryModalProps> = ({
                   <span className="font-bold text-white">{rec.callsign}</span>
                   <span className="text-slate-400 truncate">{rec.countryName}</span>
                 </div>
-                <span className="text-slate-400 shrink-0">{rec.grid}</span>
+                <span className="text-slate-400 shrink-0 text-[10.5px]">
+                  {rec.divisionPrefix ? `Div ${rec.divisionPrefix} · ` : ''}
+                  {rec.cqZone ? `CQ${rec.cqZone} ` : ''}
+                  {rec.grid}
+                </span>
               </div>
             ))}
           </div>

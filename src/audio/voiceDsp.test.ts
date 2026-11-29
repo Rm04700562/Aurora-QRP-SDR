@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeAntennaPropagationRxProfile,
   computeCalibratedAfGain,
   computeRadioVoiceFilterParams,
+  computeRxDigitalAudioGain,
   computeSidetoneGain,
+  computeTxAntennaAudioDrive,
   createDiodeSaturationCurve,
   normalizeIncomingRxVoipFrame,
   processTxMicFrame,
@@ -102,4 +105,90 @@ test('normalizeIncomingRxVoipFrame levels quiet and hot remote mics smoothly wit
   assert.ok(rQ > 0.08 && rQ < 0.45);
   assert.ok(rL > 0.08 && rL < 0.45);
   assert.ok(Math.abs(rQ - rL) < 0.12, `Expected cross-platform normalized levels within 0.12, got ${rQ} vs ${rL}`);
+});
+
+test('Audio IN and OUT scale accurately with antenna capabilities, SWR mismatch, PA state, and propagation', () => {
+  // RX profile: quiet MagLoop rejects QRN impulses far more than Vertical; high-SWR off-band attenuates RX sensitivity
+  const magloopRx = computeAntennaPropagationRxProfile({
+    noiseFloorDbm: -116,
+    antennaNoiseRejectionDb: 6.8,
+    antennaBandResonant: true,
+    swr: 1.15,
+    antennaForwardGainDbi: 0.5,
+    kIndex: 2,
+    auroraActive: false,
+    propagationRating: 'Good',
+  });
+  const verticalRx = computeAntennaPropagationRxProfile({
+    noiseFloorDbm: -116,
+    antennaNoiseRejectionDb: -2.2,
+    antennaBandResonant: true,
+    swr: 1.4,
+    antennaForwardGainDbi: 2.1,
+    kIndex: 2,
+    auroraActive: false,
+    propagationRating: 'Good',
+  });
+  const offBandYagiStorm = computeAntennaPropagationRxProfile({
+    noiseFloorDbm: -110,
+    antennaNoiseRejectionDb: 1.5,
+    antennaBandResonant: false,
+    swr: 6.2,
+    antennaForwardGainDbi: -1.5,
+    kIndex: 7,
+    auroraActive: true,
+    propagationRating: 'Aurora',
+  });
+
+  assert.ok(magloopRx.effectiveNoiseFloorDbm < verticalRx.effectiveNoiseFloorDbm);
+  assert.ok(magloopRx.qrnImpulseScale < verticalRx.qrnImpulseScale);
+  assert.ok(magloopRx.rxSensitivityGain > offBandYagiStorm.rxSensitivityGain * 2);
+
+  // Digital RX gain rises with open propagation + resonant directional gain vs off-band closed path
+  const openYagiDigital = computeRxDigitalAudioGain({
+    baseGain: 0.24,
+    snrDb: 16,
+    reliabilityPct: 88,
+    propagationOpen: true,
+    swr: 1.2,
+    isResonant: true,
+    antennaGainDb: 11,
+  });
+  const mismatchPoorDigital = computeRxDigitalAudioGain({
+    baseGain: 0.24,
+    snrDb: -8,
+    reliabilityPct: 18,
+    propagationOpen: false,
+    swr: 5.5,
+    isResonant: false,
+    antennaGainDb: -6,
+  });
+  assert.ok(openYagiDigital > mismatchPoorDigital * 2);
+
+  // TX drive scales cleanly with SWR foldback, PA boost, and resonant vs off-band capability
+  const txResonantPa = computeTxAntennaAudioDrive({
+    requestedPowerW: 150,
+    deliveredPowerW: 150,
+    swr: 1.2,
+    paActive: true,
+    paTripped: false,
+    isResonant: true,
+    propagationRating: 'Excellent',
+    auroraActive: false,
+    kIndex: 1,
+  });
+  const txFoldbackMismatch = computeTxAntennaAudioDrive({
+    requestedPowerW: 100,
+    deliveredPowerW: 36,
+    swr: 5.8,
+    paActive: false,
+    paTripped: true,
+    isResonant: false,
+    propagationRating: 'Aurora',
+    auroraActive: true,
+    kIndex: 7,
+  });
+  assert.ok(txResonantPa.txAudioDrive > txFoldbackMismatch.txAudioDrive * 2);
+  assert.ok(txResonantPa.sidetoneGainScale > txFoldbackMismatch.sidetoneGainScale);
+  assert.ok(txResonantPa.propagationEfficiencyPct > txFoldbackMismatch.propagationEfficiencyPct + 40);
 });

@@ -355,6 +355,7 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
 
   const [sstvCaption, setSstvCaption] = useState(`${callsign} · ${qth.grid}`);
+  const captionDirtyRef = useRef(false);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [capturingCam, setCapturingCam] = useState(false);
 
@@ -367,7 +368,9 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
   const modeSpec = SSTV_MODE_SPECS[sstvMode] ?? SSTV_MODE_SPECS['Robot 36'];
 
   useEffect(() => {
-    setSstvCaption(`${callsign} · ${qth.grid}`);
+    if (!captionDirtyRef.current) {
+      setSstvCaption(`${callsign} · ${qth.grid}`);
+    }
   }, [callsign, qth.grid]);
 
   const extractCanvasRgb = (canvas: HTMLCanvasElement): Uint8Array => {
@@ -743,7 +746,11 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
           <input
             type="text"
             value={sstvCaption}
-            onChange={(e) => setSstvCaption(e.target.value.slice(0, 24))}
+            onChange={(e) => {
+              const val = e.target.value.slice(0, 24);
+              captionDirtyRef.current = val.trim().length > 0;
+              setSstvCaption(val);
+            }}
             aria-label="SSTV Caption"
             placeholder="Caption"
             className="w-24 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#060b12] text-slate-200"

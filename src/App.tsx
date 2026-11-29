@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SdrAudioEngine } from './audio/sdrAudioEngine';
+import {
+  computeAntennaPropagationRxProfile,
+  computeRxDigitalAudioGain,
+  computeTxAntennaAudioDrive,
+} from './audio/voiceDsp';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { AnalogMeter } from './components/AnalogMeter';
 import { BeginnerGuideModal } from './components/BeginnerGuideModal';
@@ -28,6 +33,7 @@ import {
   getHrCountrySpec,
   jttyDurationMs,
   parseFt8Message,
+  pruneExpiredClusterSpots,
   resolveGridForCallsign,
   rttyDurationMs,
   sanitizeFt8Message,
@@ -52,6 +58,7 @@ import {
   findBandForFrequency,
   getAntennaSpec,
   getBandSpec,
+  getEffectiveAntennaBandPerformance,
   hasSendableMorse,
   isSameFrequencyAndPropagationOpen,
   isSwrHigh,
@@ -298,6 +305,8 @@ export default function App() {
   const digitalTimerRef = useRef<number | null>(null);
   const digitalProgressRef = useRef<number | null>(null);
   const sstvRxSweepRef = useRef<number | null>(null);
+  const atuTimerRef = useRef<number | null>(null);
+  const mainConsoleRef = useRef<HTMLElement | null>(null);
 
   // Live DX Cluster & Admin State
   const [clusterSpots, setClusterSpots] = useState<DxClusterSpot[]>([]);
@@ -442,6 +451,8 @@ export default function App() {
     () => evaluateBandCondition(activeBand, propagation, qth),
     [activeBand, propagation, qth]
   );
+  const bandConditionRef = useRef(bandCondition);
+  bandConditionRef.current = bandCondition;
 
   // Strongest live incoming station in passband for S-Meter (falls back to ARRL NEWS beacon only when tuned onto 14.290 MHz)
   const bestInPassband = useMemo(() => {
@@ -466,6 +477,8 @@ export default function App() {
     () => computeSwr(antennaId, activeBand, atuMatchFactor, currentFreqHz),
     [antennaId, activeBand, atuMatchFactor, currentFreqHz]
   );
+  const currentSwrRef = useRef(currentSwr);
+  currentSwrRef.current = currentSwr;
 
   const paResult = useMemo(
     () =>
@@ -479,6 +492,74 @@ export default function App() {
   );
 
   const deliveredPowerW = paResult.outputPowerW;
+
+  const rxBandPerf = useMemo(
+    () => getEffectiveAntennaBandPerformance(antennaId, activeBand),
+    [antennaId, activeBand]
+  );
+  const isAntennaResonant = useMemo(
+    () => getAntennaSpec(antennaId).resonantBands.includes(activeBand),
+    [antennaId, activeBand]
+  );
+  const isAntennaResonantRef = useRef(isAntennaResonant);
+  isAntennaResonantRef.current = isAntennaResonant;
+
+  const rxAudioProfile = useMemo(
+    () =>
+      computeAntennaPropagationRxProfile({
+        noiseFloorDbm: bandCondition.noiseDbm,
+        antennaNoiseRejectionDb: rxBandPerf.noiseRejectionDb,
+        antennaBandResonant: isAntennaResonant,
+        swr: currentSwr,
+        antennaForwardGainDbi: rxBandPerf.forwardGainDbi,
+        kIndex: propagation.kIndex,
+        auroraActive: propagation.auroraActive,
+        propagationRating: bandCondition.rating,
+        sporadicE: propagation.sporadicE,
+      }),
+    [
+      bandCondition.noiseDbm,
+      bandCondition.rating,
+      rxBandPerf.noiseRejectionDb,
+      rxBandPerf.forwardGainDbi,
+      isAntennaResonant,
+      currentSwr,
+      propagation.kIndex,
+      propagation.auroraActive,
+      propagation.sporadicE,
+    ]
+  );
+  const rxAudioProfileRef = useRef(rxAudioProfile);
+  rxAudioProfileRef.current = rxAudioProfile;
+
+  const txAntennaAudio = useMemo(
+    () =>
+      computeTxAntennaAudioDrive({
+        requestedPowerW: paResult.paActive ? paResult.outputPowerW : txPowerW,
+        deliveredPowerW,
+        swr: currentSwr,
+        paActive: paResult.paActive,
+        paTripped: paResult.paTripped,
+        isResonant: isAntennaResonant,
+        propagationRating: bandCondition.rating,
+        auroraActive: propagation.auroraActive,
+        kIndex: propagation.kIndex,
+      }),
+    [
+      paResult.paActive,
+      paResult.outputPowerW,
+      paResult.paTripped,
+      txPowerW,
+      deliveredPowerW,
+      currentSwr,
+      isAntennaResonant,
+      bandCondition.rating,
+      propagation.auroraActive,
+      propagation.kIndex,
+    ]
+  );
+  const txAntennaAudioRef = useRef(txAntennaAudio);
+  txAntennaAudioRef.current = txAntennaAudio;
 
   // Refs for smooth 30Hz TX S-Meter ballistics without resetting timers on prop ticks
   const txMeterParamsRef = useRef({
@@ -547,7 +628,7 @@ export default function App() {
   const displayedSMeterNormalized =
     isPoweredOn && isTransmitting && txSMeterState ? txSMeterState.normalized : sMeterNormalized;
 
-  // Sync Web Audio DSP parameters
+  // Sync Web Audio DSP parameters (including antenna capabilities & live propagation)
   useEffect(() => {
     audioEngineRef.current?.updateParams({
       afGainPct,
@@ -565,6 +646,16 @@ export default function App() {
       auroraFlutter: bestInPassband?.evalResult.auroraFlutter ?? (propagation.auroraActive ? 0.5 : 0),
       compressionPct,
       isPoweredOn,
+      antennaNoiseRejectionDb: rxBandPerf.noiseRejectionDb,
+      antennaBandResonant: isAntennaResonant,
+      antennaSwr: currentSwr,
+      antennaForwardGainDbi: rxBandPerf.forwardGainDbi,
+      txAudioDrive: txAntennaAudio.txAudioDrive,
+      sidetoneGainScale: txAntennaAudio.sidetoneGainScale,
+      propagationRating: bandCondition.rating,
+      kIndex: propagation.kIndex,
+      auroraActive: propagation.auroraActive,
+      sporadicE: propagation.sporadicE,
     });
   }, [
     afGainPct,
@@ -578,15 +669,24 @@ export default function App() {
     audioEnabled,
     isPoweredOn,
     bandCondition.noiseDbm,
+    bandCondition.rating,
     bestInPassband,
     propagation.auroraActive,
+    propagation.kIndex,
+    propagation.sporadicE,
     compressionPct,
+    rxBandPerf.noiseRejectionDb,
+    rxBandPerf.forwardGainDbi,
+    isAntennaResonant,
+    currentSwr,
+    txAntennaAudio.txAudioDrive,
+    txAntennaAudio.sidetoneGainScale,
   ]);
 
-  // Keep PTT section LED VU bar & ALC responsive during CW, RTTY, JTTY, SSTV, and FT8 TX
+  // Keep PTT section LED VU bar & ALC responsive during CW, RTTY, JTTY, SSTV, FT8, and DIGITAL TX
   useEffect(() => {
     if (!isPoweredOn || !isTransmitting) return;
-    if (mode !== 'CW' && mode !== 'RTTY' && mode !== 'SSTV' && mode !== 'FT8') return;
+    if (mode !== 'CW' && mode !== 'RTTY' && mode !== 'SSTV' && mode !== 'FT8' && mode !== 'DIGITAL') return;
 
     const sampleDigitalLevel = () => {
       const tel = audioEngineRef.current?.getToneTelemetry();
@@ -605,14 +705,15 @@ export default function App() {
             ? tel.markActive
             : Math.sin(nowSec * 18) > 0;
         digitalDb = (mark ? -8.0 : -10.5) + 0.9 * Math.sin(nowSec * 23);
-      } else if (mode === 'FT8') {
+      } else if (mode === 'FT8' || mode === 'DIGITAL') {
         const ripple = tel?.freqHz ? ((tel.freqHz % 50) / 50) * 2.2 : 0;
         digitalDb = -9.2 + ripple + 0.8 * Math.sin(nowSec * 16);
       } else if (mode === 'SSTV') {
         digitalDb = -8.5 + 2.4 * Math.sin(nowSec * 11) + 0.8 * Math.cos(nowSec * 27);
       }
 
-      const combinedDb = Number(Math.max(digitalDb, liveMicDb).toFixed(1));
+      const driveOffsetDb = 20 * Math.log10(Math.max(0.28, txAntennaAudioRef.current.txAudioDrive));
+      const combinedDb = Number(Math.max(-55, Math.min(0, Math.max(digitalDb + driveOffsetDb, liveMicDb))).toFixed(1));
       const alcVal = Math.max(12, Math.min(92, Math.round(58 + (combinedDb + 12) * 3.2)));
       setMicLevelDb(combinedDb);
       setAlcPct(alcVal);
@@ -650,7 +751,9 @@ export default function App() {
     fetch('/api/cluster')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { spots?: DxClusterSpot[] } | null) => {
-        if (data?.spots && Array.isArray(data.spots)) setClusterSpots(data.spots);
+        if (data?.spots && Array.isArray(data.spots)) {
+          setClusterSpots(pruneExpiredClusterSpots(data.spots));
+        }
       })
       .catch(() => {});
 
@@ -713,8 +816,16 @@ export default function App() {
       })
       .catch(() => {});
 
+    const clusterPruneTimer = window.setInterval(() => {
+      setClusterSpots((prev) => {
+        const pruned = pruneExpiredClusterSpots(prev);
+        return pruned.length === prev.length ? prev : pruned;
+      });
+    }, 15_000);
+
     return () => {
       window.clearInterval(rolloverTimer);
+      window.clearInterval(clusterPruneTimer);
     };
   }, [radioId]);
 
@@ -807,6 +918,9 @@ export default function App() {
         if (msg.type === 'welcome') {
           if (typeof msg.clientId === 'string') setClientId(msg.clientId);
           if (msg.propagation) setPropagation(msg.propagation as PropagationConditions);
+          if (Array.isArray(msg.clusterSpots)) {
+            setClusterSpots(pruneExpiredClusterSpots(msg.clusterSpots as DxClusterSpot[]));
+          }
         } else if (msg.type === 'station:list' && Array.isArray(msg.stations)) {
           const nextStations = msg.stations as RemoteStation[];
           setRemotePeers(nextStations);
@@ -834,7 +948,11 @@ export default function App() {
           setPropagation(msg.conditions as PropagationConditions);
         } else if (msg.type === 'cluster:spot' && msg.spot) {
           const spot = msg.spot as DxClusterSpot;
-          setClusterSpots((prev) => [spot, ...prev.filter((s) => s.id !== spot.id)].slice(0, 100));
+          setClusterSpots((prev) =>
+            pruneExpiredClusterSpots([spot, ...prev.filter((s) => s.id !== spot.id)]).slice(0, 100)
+          );
+        } else if (msg.type === 'cluster:sync' && Array.isArray(msg.spots)) {
+          setClusterSpots(pruneExpiredClusterSpots(msg.spots as DxClusterSpot[]));
         } else if (msg.type === 'admin:assist') {
           if (typeof msg.newCallsign === 'string' && msg.newCallsign) {
             setCallsign(msg.newCallsign);
@@ -943,38 +1061,57 @@ export default function App() {
                 auroraFlutter: match.evalResult.auroraFlutter,
                 freqOffsetHz: match.evalResult.freqOffsetHz,
                 inPassband: true,
+                rxSensitivityGain: rxAudioProfileRef.current.rxSensitivityGain,
               });
             }
           } else if (msg.qth && typeof msg.qth === 'object') {
-            const gate = isSameFrequencyAndPropagationOpen({
+            const transientStation: RemoteStation = {
+              id: fromId,
+              callsign: typeof msg.callsign === 'string' ? msg.callsign : 'RX',
+              serverId: 'global',
+              groupId: 'open-hf',
+              band: (msg.band as BandId) ?? activeBandRef.current,
+              frequencyHz: Number(msg.frequencyHz ?? effectiveRxFreqRef.current),
+              mode: (msg.mode as RadioMode) ?? 'USB',
+              powerW: typeof msg.powerW === 'number' ? msg.powerW : 25,
+              antennaId: typeof msg.antennaId === 'string' ? (msg.antennaId as AntennaId) : 'dipole',
+              rotorHeadingDeg: typeof msg.rotorHeadingDeg === 'number' ? msg.rotorHeadingDeg : 0,
+              qth: msg.qth as QthLocation,
+              isTransmitting: true,
+              lastActiveAt: Date.now(),
+            };
+            const transientEval = evaluateRemoteSignal({
+              station: transientStation,
               rxQth: qthRef.current,
-              txQth: msg.qth as QthLocation,
               rxBand: activeBandRef.current,
-              txBand: msg.band as BandId,
               rxFrequencyHz: effectiveRxFreqRef.current,
-              txFrequencyHz: Number(msg.frequencyHz ?? 0),
+              rxMode: modeRef.current,
               rxFilterWidthKhz: filterWidthKhzRef.current,
+              rxAntennaId: antennaIdRef.current,
+              rxRotorHeadingDeg: rotorHeadingDegRef.current,
+              rxRfGainPct: rfGainPctRef.current,
               conditions: propagationRef.current,
             });
             if (msg.band === activeBandRef.current) {
               recordSignalBurst({
                 id: `voip-${fromId}`,
                 band: msg.band as BandId,
-                frequencyHz: Number(msg.frequencyHz ?? effectiveRxFreqRef.current),
-                mode: (msg.mode as RadioMode) ?? 'USB',
-                powerDbm: -74,
+                frequencyHz: transientStation.frequencyHz,
+                mode: transientStation.mode,
+                powerDbm: Math.max(-108, transientEval.rxPowerDbm),
                 durationMs: 420,
                 isVoice: true,
               });
             }
-            if (gate.allowed) {
+            if (transientEval.inPassband && transientEval.propagationOpen) {
               audioEngineRef.current?.playIncomingVoipPcm({
                 pcm16Base64: msg.pcm16,
                 sampleRate: typeof msg.sampleRate === 'number' ? msg.sampleRate : 16000,
-                snrDb: 12,
-                auroraFlutter: gate.voacap.auroraFlutter,
-                freqOffsetHz: Number(msg.frequencyHz ?? 0) - effectiveRxFreqRef.current,
+                snrDb: transientEval.snrDb,
+                auroraFlutter: transientEval.auroraFlutter,
+                freqOffsetHz: transientEval.freqOffsetHz,
                 inPassband: true,
+                rxSensitivityGain: rxAudioProfileRef.current.rxSensitivityGain,
               });
             }
           }
@@ -1024,11 +1161,22 @@ export default function App() {
               ...prev.slice(0, 49),
             ]);
             if (audioEnabledRef.current) {
+              const rxCwGain = computeRxDigitalAudioGain({
+                baseGain: 0.24,
+                snrDb: match?.evalResult.snrDb ?? 6,
+                reliabilityPct: match?.evalResult.reliabilityPct,
+                propagationOpen: match
+                  ? match.evalResult.propagationOpen
+                  : bandConditionRef.current.rating !== 'Poor',
+                swr: currentSwrRef.current,
+                isResonant: isAntennaResonantRef.current,
+                antennaGainDb: match?.evalResult.rxAntennaGainDb,
+              });
               audioEngineRef.current?.playMorseSequence(
                 msg.text,
                 typeof msg.wpm === 'number' ? msg.wpm : 15,
                 720,
-                0.24,
+                rxCwGain,
                 false
               );
             }
@@ -1091,7 +1239,18 @@ export default function App() {
               ...prev.slice(0, 49),
             ]);
             if (audioEnabledRef.current) {
-              audioEngineRef.current?.playRttySequence(msg.text, 0.16, false, rxAlignedCfg);
+              const rxRttyGain = computeRxDigitalAudioGain({
+                baseGain: 0.16,
+                snrDb: match?.evalResult.snrDb ?? 6,
+                reliabilityPct: match?.evalResult.reliabilityPct,
+                propagationOpen: match
+                  ? match.evalResult.propagationOpen
+                  : bandConditionRef.current.rating !== 'Poor',
+                swr: currentSwrRef.current,
+                isResonant: isAntennaResonantRef.current,
+                antennaGainDb: match?.evalResult.rxAntennaGainDb,
+              });
+              audioEngineRef.current?.playRttySequence(msg.text, rxRttyGain, false, rxAlignedCfg);
             }
           }
         } else if (msg.type === 'jtty:tx' && typeof msg.text === 'string') {
@@ -1144,7 +1303,18 @@ export default function App() {
               ...prev.slice(0, 49),
             ]);
             if (audioEnabledRef.current) {
-              audioEngineRef.current?.playJttySequence(msg.text, 0.16, false, peerCfg);
+              const rxJttyGain = computeRxDigitalAudioGain({
+                baseGain: 0.16,
+                snrDb: match?.evalResult.snrDb ?? 6,
+                reliabilityPct: match?.evalResult.reliabilityPct,
+                propagationOpen: match
+                  ? match.evalResult.propagationOpen
+                  : bandConditionRef.current.rating !== 'Poor',
+                swr: currentSwrRef.current,
+                isResonant: isAntennaResonantRef.current,
+                antennaGainDb: match?.evalResult.rxAntennaGainDb,
+              });
+              audioEngineRef.current?.playJttySequence(msg.text, rxJttyGain, false, peerCfg);
             }
           }
         } else if (msg.type === 'ft8:tx' && typeof msg.message === 'string') {
@@ -1199,7 +1369,19 @@ export default function App() {
           setFt8Log((prev) => [line, ...prev.slice(0, 59)]);
           if (audioEnabledRef.current) {
             const tones = encodeFt8Tones(msg.message);
-            audioEngineRef.current?.playFt8Sequence(tones, line.audioFreqHz, 0.16, false);
+            const rxFt8Gain = computeRxDigitalAudioGain({
+              baseGain: 0.16,
+              snrDb: match?.evalResult.snrDb ?? -4,
+              reliabilityPct: match?.evalResult.reliabilityPct,
+              propagationOpen: match
+                ? match.evalResult.propagationOpen
+                : bandConditionRef.current.rating !== 'Poor',
+              swr: currentSwrRef.current,
+              isResonant: isAntennaResonantRef.current,
+              antennaGainDb: match?.evalResult.rxAntennaGainDb,
+              isWeakSignalDigital: true,
+            });
+            audioEngineRef.current?.playFt8Sequence(tones, line.audioFreqHz, rxFt8Gain, false);
           }
         } else if (msg.type === 'sstv:tx' && typeof msg.pixelsBase64 === 'string') {
           if (!isPoweredOnRef.current) return;
@@ -1253,13 +1435,24 @@ export default function App() {
           if (audioEnabledRef.current) {
             const rgb = decodeBase64ToRgb(msg.pixelsBase64, width * height * 3);
             const durMs = (SSTV_MODE_SPECS[sstvMode] ?? SSTV_MODE_SPECS['Robot 36']).txSweepMs;
+            const rxSstvGain = computeRxDigitalAudioGain({
+              baseGain: 0.16,
+              snrDb: match?.evalResult.snrDb ?? 6,
+              reliabilityPct: match?.evalResult.reliabilityPct,
+              propagationOpen: match
+                ? match.evalResult.propagationOpen
+                : bandConditionRef.current.rating !== 'Poor',
+              swr: currentSwrRef.current,
+              isResonant: isAntennaResonantRef.current,
+              antennaGainDb: match?.evalResult.rxAntennaGainDb,
+            });
             audioEngineRef.current?.playSstvSequenceFromRgb(
               rgb,
               width,
               height,
               sstvMode,
               durMs,
-              0.16,
+              rxSstvGain,
               false
             );
           }
@@ -1326,6 +1519,12 @@ export default function App() {
     setAudioEnabled(STARTUP_TRANSCEIVER_STATE.audioEnabled);
     pttMicRef.current = setPowerState(pttMicRef.current, STARTUP_TRANSCEIVER_STATE.isPoweredOn);
   }, []);
+
+  useEffect(() => {
+    if (mainConsoleRef.current) {
+      mainConsoleRef.current.inert = !isPoweredOn;
+    }
+  }, [isPoweredOn]);
 
   useEffect(() => {
     if (!isPoweredOn || !audioEnabled) return;
@@ -1452,6 +1651,14 @@ export default function App() {
     return () => {
       clearCwTimers();
       clearDigitalTimers();
+      if (atuTimerRef.current !== null) {
+        window.clearTimeout(atuTimerRef.current);
+        atuTimerRef.current = null;
+      }
+      if (sstvRxSweepRef.current !== null) {
+        window.clearInterval(sstvRxSweepRef.current);
+        sstvRxSweepRef.current = null;
+      }
       audioEngineRef.current?.dispose();
     };
   }, [clearCwTimers, clearDigitalTimers]);
@@ -1463,11 +1670,20 @@ export default function App() {
       if (!next) {
         clearCwTimers();
         clearDigitalTimers();
+        if (atuTimerRef.current !== null) {
+          window.clearTimeout(atuTimerRef.current);
+          atuTimerRef.current = null;
+        }
+        if (sstvRxSweepRef.current !== null) {
+          window.clearInterval(sstvRxSweepRef.current);
+          sstvRxSweepRef.current = null;
+        }
         audioEngineRef.current?.stopMorseSequence();
         audioEngineRef.current?.stopMicrophone();
         audioEngineRef.current?.setTransmitting(false);
         isSendingCwRef.current = false;
         isTransmittingRef.current = false;
+        setIsTuningAtu(false);
         setPttHeld(false);
         setPttLatched(false);
         setIsSendingCw(false);
@@ -1593,7 +1809,7 @@ export default function App() {
     setIsTransmitting(true);
     setChecklist((c) => ({ ...c, transmittedOrCw: true }));
 
-    if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8') {
+    if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL') {
       audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign);
       setMicLevelDb(-9.5);
       setAlcPct(62);
@@ -1619,7 +1835,7 @@ export default function App() {
       setIsTransmitting(true);
       setChecklist((c) => ({ ...c, transmittedOrCw: true }));
 
-      if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8') {
+      if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL') {
         audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign);
         setMicLevelDb(-9.5);
         setAlcPct(62);
@@ -1774,7 +1990,13 @@ export default function App() {
     }
 
     if (isTransmittingRef.current && isPoweredOnRef.current) {
-      if (nextMode === 'CW' || nextMode === 'RTTY' || nextMode === 'SSTV' || nextMode === 'FT8') {
+      if (
+        nextMode === 'CW' ||
+        nextMode === 'RTTY' ||
+        nextMode === 'SSTV' ||
+        nextMode === 'FT8' ||
+        nextMode === 'DIGITAL'
+      ) {
         audioEngineRef.current?.startContinuousModeTxTone(nextMode, rttyConfigRef.current, callsign);
       } else {
         audioEngineRef.current?.stopMorseSequence();
@@ -1818,14 +2040,27 @@ export default function App() {
     handleTuneToFrequency(ARRL_NEWS_BEACON.frequencyHz, ARRL_NEWS_BEACON.mode);
     handleSetRotorTarget(arrlNewsBeaconEval.evalResult.bearingToTxDeg);
     if (isPoweredOn && audioEnabledRef.current) {
+      const beaconGain = computeRxDigitalAudioGain({
+        baseGain: 0.2,
+        snrDb: arrlNewsBeaconEval.evalResult.snrDb,
+        reliabilityPct: arrlNewsBeaconEval.evalResult.reliabilityPct,
+        propagationOpen: arrlNewsBeaconEval.evalResult.propagationOpen,
+        swr: currentSwrRef.current,
+        isResonant: isAntennaResonantRef.current,
+        antennaGainDb: arrlNewsBeaconEval.evalResult.rxAntennaGainDb,
+      });
       void audioEngineRef.current?.resumeIfNeeded().then(() => {
-        audioEngineRef.current?.playMorseSequence('QST DE W1AW ARRL NEWS K', 16, 720, 0.2, false);
+        audioEngineRef.current?.playMorseSequence('QST DE W1AW ARRL NEWS K', 16, 720, beaconGain, false);
       });
     }
   }, [
     handleTuneToFrequency,
     handleSetRotorTarget,
     arrlNewsBeaconEval.evalResult.bearingToTxDeg,
+    arrlNewsBeaconEval.evalResult.snrDb,
+    arrlNewsBeaconEval.evalResult.reliabilityPct,
+    arrlNewsBeaconEval.evalResult.propagationOpen,
+    arrlNewsBeaconEval.evalResult.rxAntennaGainDb,
     isPoweredOn,
   ]);
 
@@ -1858,14 +2093,20 @@ export default function App() {
   }, [callsign, callsignPermanent, txPowerW, compressionPct]);
 
   const handleRunAtuTune = useCallback(() => {
-    if (isTuningAtu) return;
+    if (!isPoweredOnRef.current || isTuningAtu) return;
+    if (atuTimerRef.current !== null) {
+      window.clearTimeout(atuTimerRef.current);
+      atuTimerRef.current = null;
+    }
     setIsTuningAtu(true);
     pttMicRef.current = beginAutomatedTx(pttMicRef.current);
     audioEngineRef.current?.setTransmitting(true);
     isTransmittingRef.current = true;
     setIsTransmitting(true);
     audioEngineRef.current?.playTuneTone(850);
-    window.setTimeout(() => {
+    atuTimerRef.current = window.setTimeout(() => {
+      atuTimerRef.current = null;
+      if (!isPoweredOnRef.current) return;
       setAtuMatchFactor(0.92);
       setIsTuningAtu(false);
       pttMicRef.current = endAutomatedTx(pttMicRef.current);
@@ -1916,8 +2157,9 @@ export default function App() {
         ...prev.slice(0, 49),
       ]);
 
-      // Always play audible Morse sidetone on TX
-      audioEngineRef.current?.playMorseSequence(msg, cwWpm, 720, 0.3, true);
+      // Always play audible Morse sidetone on TX scaled by antenna/PA output capability
+      const cwSidetoneGain = Number((0.3 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
+      audioEngineRef.current?.playMorseSequence(msg, cwWpm, 720, cwSidetoneGain, true);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -1998,7 +2240,8 @@ export default function App() {
       ]);
 
       const cfg = rttyConfigRef.current;
-      audioEngineRef.current?.playRttySequence(clean, 0.26, true, cfg);
+      const rttySidetoneGain = Number((0.26 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
+      audioEngineRef.current?.playRttySequence(clean, rttySidetoneGain, true, cfg);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'rtty:tx', text: clean, rttyConfig: cfg }));
@@ -2076,7 +2319,8 @@ export default function App() {
       ]);
 
       const cfg = jttyConfigRef.current;
-      audioEngineRef.current?.playJttySequence(clean, 0.26, true, cfg);
+      const jttySidetoneGain = Number((0.26 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
+      audioEngineRef.current?.playJttySequence(clean, jttySidetoneGain, true, cfg);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'jtty:tx', text: clean, jttyConfig: cfg }));
@@ -2140,13 +2384,14 @@ export default function App() {
       const spec = SSTV_MODE_SPECS[payload.sstvMode] ?? SSTV_MODE_SPECS['Robot 36'];
       const durationMs = spec.txSweepMs;
       const rgb = decodeBase64ToRgb(payload.pixelsBase64, payload.width * payload.height * 3);
+      const sstvSidetoneGain = Number((0.24 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
       audioEngineRef.current?.playSstvSequenceFromRgb(
         rgb,
         payload.width,
         payload.height,
         payload.sstvMode,
         durationMs,
-        0.24,
+        sstvSidetoneGain,
         true
       );
 
@@ -2267,7 +2512,8 @@ export default function App() {
       setFt8Log((prev) => [txLine, ...prev.slice(0, 59)]);
 
       const tones = encodeFt8Tones(clean);
-      audioEngineRef.current?.playFt8Sequence(tones, audioFreqHz, 0.26, true);
+      const ft8SidetoneGain = Number((0.26 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
+      audioEngineRef.current?.playFt8Sequence(tones, audioFreqHz, ft8SidetoneGain, true);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -2525,6 +2771,7 @@ export default function App() {
 
         {/* Main Console Body */}
         <main
+          ref={mainConsoleRef}
           aria-disabled={!isPoweredOn}
           className={`p-1.5 flex flex-col gap-1.5 w-full transition-opacity duration-200 ${
             isPoweredOn ? 'opacity-100' : 'opacity-45 pointer-events-none select-none'
@@ -2734,19 +2981,22 @@ export default function App() {
                 onLoopbackDecodeRtty={handleLoopbackRtty}
                 onStopDigitalTx={handleStopDigitalTx}
                 onLogQso={(dxCall, qsoMode) => {
-                  const dxGrid =
-                    resolveGridForCallsign(dxCall, remotePeers, callsignDirectory) || qth.grid;
-                  void handleAddQso({
-                    callsign: dxCall,
-                    band: activeBand,
-                    frequencyHz: currentFreqHz,
-                    mode: qsoMode,
-                    rstSent: '599',
-                    rstRcvd: '599',
-                    powerW: deliveredPowerW,
-                    grid: dxGrid,
-                    notes: `${qsoMode} contact via Aurora 100W SDR`,
-                  });
+                  const cleanDxCall = dxCall.trim().toUpperCase();
+                  if (cleanDxCall) {
+                    const dxGrid =
+                      resolveGridForCallsign(cleanDxCall, remotePeers, callsignDirectory) || qth.grid;
+                    void handleAddQso({
+                      callsign: cleanDxCall,
+                      band: activeBand,
+                      frequencyHz: currentFreqHz,
+                      mode: qsoMode,
+                      rstSent: '599',
+                      rstRcvd: '599',
+                      powerW: deliveredPowerW,
+                      grid: dxGrid,
+                      notes: `${qsoMode} contact via Aurora 100W SDR`,
+                    });
+                  }
                   setShowQsoModal(true);
                 }}
                 audioEngine={audioEngineRef.current}

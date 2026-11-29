@@ -112,8 +112,8 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
         const active = isPoweredOn && (isJttyTel || isSendingJtty);
         const markOn = isJttyTel ? Boolean(tel?.markActive) : true;
 
-        setToneActive(active);
-        setActiveToneMark(markOn);
+        setToneActive((prev) => (prev === active ? prev : active));
+        setActiveToneMark((prev) => (prev === markOn ? prev : markOn));
 
         phase += active ? 0.38 : 0.12;
         ctx.save();
@@ -438,7 +438,7 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
               type="button"
               data-testid="jtty-log-qso-button"
               disabled={!isPoweredOn}
-              onClick={() => onLogQso(dxCall || 'JA1AA', 'RTTY')}
+              onClick={() => onLogQso(dxCall.trim(), 'RTTY')}
               className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40"
               title="Log JTTY contact to station logbook"
             >

@@ -1,3 +1,4 @@
+import { PropagationRating } from '../radio/physics';
 import { RadioMode } from '../types/radio';
 
 export interface RadioVoiceFilterParams {
@@ -11,6 +12,168 @@ export interface RadioVoiceFilterParams {
   presenceGainDb: number;
   presenceQ: number;
   voiceSaturationAmount: number;
+}
+
+export interface AntennaPropagationRxParams {
+  noiseFloorDbm: number;
+  antennaNoiseRejectionDb: number;
+  antennaBandResonant: boolean;
+  swr: number;
+  antennaForwardGainDbi: number;
+  kIndex: number;
+  auroraActive: boolean;
+  propagationRating: PropagationRating;
+  sporadicE?: boolean;
+}
+
+export interface AntennaPropagationRxProfile {
+  effectiveNoiseFloorDbm: number;
+  rxMismatchAttenuation: number;
+  rxSensitivityGain: number;
+  qrnNoiseScale: number;
+  qrnImpulseScale: number;
+}
+
+export interface TxAntennaAudioDriveResult {
+  txAudioDrive: number;
+  sidetoneGainScale: number;
+  propagationEfficiencyPct: number;
+}
+
+/**
+ * Computes receiver Audio-IN sensitivity and atmospheric QRN noise scaling from
+ * the selected antenna's noise rejection, resonance, SWR, forward gain, and live propagation.
+ */
+export function computeAntennaPropagationRxProfile(
+  params: AntennaPropagationRxParams
+): AntennaPropagationRxProfile {
+  const safeSwr = Number.isFinite(params.swr) ? Math.max(1.0, params.swr) : 1.0;
+  const swrLoss = 1 / (1 + Math.max(0, safeSwr - 1.5) * 0.28);
+  const resonantScale = params.antennaBandResonant ? 1.0 : 0.42;
+  const rxMismatchAttenuation = Number(Math.max(0.22, Math.min(1.0, swrLoss * resonantScale)).toFixed(4));
+
+  const forwardGainBonus = Math.max(-0.12, Math.min(0.32, params.antennaForwardGainDbi * 0.024));
+  const rxSensitivityGain = Number(
+    Math.max(0.22, Math.min(1.32, rxMismatchAttenuation * (0.9 + forwardGainBonus))).toFixed(4)
+  );
+
+  const effectiveNoiseFloorDbm = Number(
+    (params.noiseFloorDbm - params.antennaNoiseRejectionDb).toFixed(1)
+  );
+
+  const ratingNoiseFactor =
+    params.propagationRating === 'Aurora'
+      ? 1.32
+      : params.propagationRating === 'Poor'
+      ? 1.18
+      : params.propagationRating === 'Fair'
+      ? 1.04
+      : params.propagationRating === 'Good'
+      ? 0.94
+      : 0.88;
+  const kScale = 0.88 + Math.max(0, Math.min(9, params.kIndex)) * 0.055;
+  const baseBandScale = Math.max(0.55, Math.min(1.75, 1 + (effectiveNoiseFloorDbm + 118) / 26));
+  const loopQrnRejection = Math.max(0.45, Math.min(1.25, 1 - params.antennaNoiseRejectionDb * 0.055));
+
+  const qrnNoiseScale = Number(
+    Math.max(0.18, Math.min(1.9, baseBandScale * kScale * ratingNoiseFactor * (0.45 + 0.55 * rxMismatchAttenuation))).toFixed(4)
+  );
+
+  const stormImpulseBoost =
+    (params.auroraActive ? 1.35 : 1.0) *
+    (params.sporadicE ? 1.12 : 1.0) *
+    (0.85 + Math.max(0, Math.min(9, params.kIndex)) * 0.075);
+  const qrnImpulseScale = Number(
+    Math.max(0.15, Math.min(2.1, baseBandScale * loopQrnRejection * stormImpulseBoost * (0.4 + 0.6 * rxMismatchAttenuation))).toFixed(4)
+  );
+
+  return {
+    effectiveNoiseFloorDbm,
+    rxMismatchAttenuation,
+    rxSensitivityGain,
+    qrnNoiseScale,
+    qrnImpulseScale,
+  };
+}
+
+/**
+ * Scales incoming CW/RTTY/JTTY/FT8/SSTV audio level according to path SNR,
+ * VOACAP reliability, antenna gain, band resonance, and SWR matching.
+ */
+export function computeRxDigitalAudioGain(params: {
+  baseGain: number;
+  snrDb: number;
+  reliabilityPct?: number;
+  propagationOpen?: boolean;
+  swr: number;
+  isResonant: boolean;
+  antennaGainDb?: number;
+  isWeakSignalDigital?: boolean;
+}): number {
+  const safeBase = Math.max(0.05, Math.min(0.45, params.baseGain));
+  const safeSwr = Number.isFinite(params.swr) ? Math.max(1.0, params.swr) : 1.0;
+  const swrFactor = 1 / (1 + Math.max(0, safeSwr - 1.5) * 0.25);
+  const resFactor = params.isResonant ? 1.0 : 0.45;
+  const snrNorm = params.isWeakSignalDigital
+    ? Math.max(0.32, Math.min(1.25, (params.snrDb + 26) / 28))
+    : Math.max(0.24, Math.min(1.3, (params.snrDb + 16) / 30));
+  const rel = Math.max(0, Math.min(100, params.reliabilityPct ?? 65)) / 100;
+  const propFactor = params.propagationOpen === false ? 0.35 : 0.58 + 0.48 * rel;
+  const antGainFactor = 1 + Math.max(-0.28, Math.min(0.32, (params.antennaGainDb ?? 0) * 0.025));
+  return Number(
+    Math.max(0.03, Math.min(0.48, safeBase * snrNorm * propFactor * swrFactor * resFactor * antGainFactor)).toFixed(4)
+  );
+}
+
+/**
+ * Computes TX Audio-OUT drive and monitor headroom from delivered RF power,
+ * SWR foldback, linear PA state, antenna band resonance, and propagation.
+ */
+export function computeTxAntennaAudioDrive(params: {
+  requestedPowerW: number;
+  deliveredPowerW: number;
+  swr: number;
+  paActive: boolean;
+  paTripped: boolean;
+  isResonant: boolean;
+  propagationRating: PropagationRating;
+  auroraActive: boolean;
+  kIndex: number;
+}): TxAntennaAudioDriveResult {
+  const req = Math.max(0.1, params.requestedPowerW);
+  const deliv = Math.max(0.1, params.deliveredPowerW);
+  const foldbackRatio = Math.max(0.35, Math.min(1.0, deliv / req));
+  const safeSwr = Number.isFinite(params.swr) ? Math.max(1.0, params.swr) : 1.0;
+  const swrDrive = 1 / (1 + Math.max(0, safeSwr - 1.6) * 0.22);
+  const resonantFactor = params.isResonant ? 1.0 : 0.65;
+  const paBoost = params.paTripped ? 0.72 : params.paActive ? 1.12 : 1.0;
+  const propBase =
+    params.propagationRating === 'Excellent'
+      ? 96
+      : params.propagationRating === 'Good'
+      ? 80
+      : params.propagationRating === 'Fair'
+      ? 58
+      : params.propagationRating === 'Aurora'
+      ? 36
+      : 28;
+  const kPenalty = Math.max(0, params.kIndex - 2) * 4 + (params.auroraActive ? 10 : 0);
+  const propEff = Math.round(
+    Math.max(10, Math.min(100, (propBase - kPenalty) * foldbackRatio * (params.isResonant ? 1.0 : 0.6)))
+  );
+
+  const txAudioDrive = Number(
+    Math.max(0.28, Math.min(1.18, foldbackRatio * swrDrive * resonantFactor * paBoost)).toFixed(4)
+  );
+  const sidetoneGainScale = Number(
+    Math.max(0.38, Math.min(1.12, 0.45 + 0.55 * txAudioDrive)).toFixed(4)
+  );
+
+  return {
+    txAudioDrive,
+    sidetoneGainScale,
+    propagationEfficiencyPct: propEff,
+  };
 }
 
 /**
@@ -185,13 +348,14 @@ export function createDiodeSaturationCurve(amount = 0.28, size = 256): Float32Ar
 
 /**
  * Processes a raw microphone buffer into an anti-aliased, 300 Hz HPF + speech-compressed 16 kHz
- * transceiver TX baseband PCM16 frame, ensuring uniform loudness across platform mics.
+ * transceiver TX baseband PCM16 frame, scaled by antenna/PA drive and uniform across platform mics.
  */
 export function processTxMicFrame(
   input: Float32Array,
   inputSampleRate: number,
   compressionPct: number,
-  targetRate = 16000
+  targetRate = 16000,
+  txDriveScale = 1.0
 ): { pcm16: Int16Array; rms: number; db: number; alcPct: number } {
   const safeRate = Math.max(8000, inputSampleRate || 48000);
   const ratio = Math.max(1, safeRate / targetRate);
@@ -242,13 +406,14 @@ export function processTxMicFrame(
 
   const rawRms = Math.sqrt(rawSumSq / outLen);
   const compNorm = Math.max(0, Math.min(1, compressionPct / 100));
+  const safeTxDrive = Math.max(0.25, Math.min(1.18, Number.isFinite(txDriveScale) ? txDriveScale : 1.0));
 
-  // Cross-platform AGC auto-leveling + RF speech processor drive
+  // Cross-platform AGC auto-leveling + RF speech processor drive + antenna/PA headroom scaling
   const autoGain =
     rawRms > 0.0025
       ? Math.max(0.65, Math.min(4.2, (0.14 + compNorm * 0.14) / rawRms))
       : 1.0;
-  const drive = autoGain * (1 + compNorm * 1.45);
+  const drive = autoGain * (1 + compNorm * 1.45) * safeTxDrive;
 
   const pcm16 = new Int16Array(outLen);
   let outSumSq = 0;
@@ -279,12 +444,13 @@ export function processTxMicFrame(
 
 /**
  * Levels incoming remote operator VoIP PCM frames across heterogeneous platform mics
- * and applies authentic SSB RF path scaling & aurora flutter before feeding the IF filter chain.
+ * and applies authentic SSB RF path scaling, antenna sensitivity, and aurora flutter.
  */
 export function normalizeIncomingRxVoipFrame(
   int16: Int16Array,
   snrDb: number,
-  auroraFlutter: number
+  auroraFlutter: number,
+  rxSensitivityGain = 1.0
 ): Float32Array {
   const len = int16.length;
   const out = new Float32Array(len);
@@ -301,7 +467,8 @@ export function normalizeIncomingRxVoipFrame(
   const levelNormalize =
     frameRms > 0.0025 ? Math.max(0.22, Math.min(8.5, 0.19 / frameRms)) : 1.0;
   const snrGain = Math.max(0.36, Math.min(1.25, (snrDb + 18) / 28));
-  const combinedGain = levelNormalize * snrGain;
+  const safeRxScale = Math.max(0.2, Math.min(1.35, Number.isFinite(rxSensitivityGain) ? rxSensitivityGain : 1.0));
+  const combinedGain = levelNormalize * snrGain * safeRxScale;
 
   for (let i = 0; i < len; i++) {
     let s = (int16[i] / 32768) * combinedGain;
