@@ -22,8 +22,11 @@ import {
   evaluateVoacapPath,
   getMsUntilNextUtcHour,
   getNextTopOfHourUtcLabel,
+  isPropagationSnapshotStale,
   maidenheadFromLatLon,
   MAX_TX_POWER_W,
+  parseNoaaSwpcFeeds,
+  ssnFromSfi,
 } from './src/radio/physics';
 import {
   formatHrCallsign,
@@ -37,12 +40,22 @@ import {
   sanitizeRttyText,
 } from './src/radio/digitalModes';
 
+import {
+  ADMIN_OPERATOR_CALLSIGN,
+  AdminAuthManager,
+  SaltedPasscodeHash,
+} from './src/server/adminAuth';
+import {
+  BlockedCallsignEntry,
+  normalizeTargetCallsign,
+  validateModerationRequest,
+} from './src/server/adminModeration';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-const ADMIN_OPERATOR_CALLSIGN = 'ZS1ROM';
 const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const CALLSIGN_STORE_PATH = path.resolve(__dirname, '.aurora-callsigns.json');
 
@@ -64,8 +77,14 @@ interface AssignedRadioIdentity {
 
 const clients = new Map<string, ClientConnection>();
 const bannedCallsigns = new Set<string>();
-const adminTokens = new Map<string, { operator: string; expiresAt: number }>();
-let claimedAdminCred: { salt: string; hash: string } | null = null;
+const blockedMeta = new Map<string, BlockedCallsignEntry>();
+const adminAuth = new AdminAuthManager({
+  sessionSecret: ADMIN_SESSION_SECRET,
+  getEnvPasscode: () => process.env.ADMIN_PASSCODE ?? '',
+  onClaimedCredChange: () => {
+    saveCallsignStore();
+  },
+});
 
 let sharedPropagation: PropagationConditions = computeHourlyPropagationSnapshot(Date.now());
 
@@ -96,6 +115,9 @@ function loadCallsignStore() {
       divisionCounters?: Record<string, number>;
       registry?: CallsignRecord[];
       assignedRadios?: Record<string, AssignedRadioIdentity>;
+      bannedCallsigns?: string[];
+      blockedMeta?: Record<string, BlockedCallsignEntry>;
+      claimedAdminCred?: SaltedPasscodeHash | null;
     };
     if (parsed.divisionCounters) {
       for (const [div, count] of Object.entries(parsed.divisionCounters)) {
@@ -131,9 +153,50 @@ function loadCallsignStore() {
         }
       }
     }
+    if (Array.isArray(parsed.bannedCallsigns)) {
+      for (const call of parsed.bannedCallsigns) {
+        const clean = normalizeTargetCallsign(call);
+        if (clean && clean !== ADMIN_OPERATOR_CALLSIGN) {
+          bannedCallsigns.add(clean);
+        }
+      }
+    }
+    if (parsed.blockedMeta && typeof parsed.blockedMeta === 'object') {
+      for (const [call, entry] of Object.entries(parsed.blockedMeta)) {
+        const clean = normalizeTargetCallsign(call);
+        if (clean && clean !== ADMIN_OPERATOR_CALLSIGN && entry && typeof entry.reason === 'string') {
+          bannedCallsigns.add(clean);
+          blockedMeta.set(clean, {
+            callsign: clean,
+            reason: entry.reason.slice(0, 120),
+            blockedAt: typeof entry.blockedAt === 'string' ? entry.blockedAt : nowUtcLabel(),
+            blockedBy: typeof entry.blockedBy === 'string' ? entry.blockedBy : ADMIN_OPERATOR_CALLSIGN,
+          });
+        }
+      }
+    }
+    if (parsed.claimedAdminCred) {
+      adminAuth.loadClaimedCred(parsed.claimedAdminCred);
+    }
   } catch {
     // Ignore malformed store file on boot
   }
+}
+
+function getBlockedEntries(): BlockedCallsignEntry[] {
+  return Array.from(bannedCallsigns)
+    .sort()
+    .map((callsign) => {
+      const meta = blockedMeta.get(callsign);
+      return (
+        meta ?? {
+          callsign,
+          reason: `Blocked by ${ADMIN_OPERATOR_CALLSIGN} Net Control`,
+          blockedAt: '',
+          blockedBy: ADMIN_OPERATOR_CALLSIGN,
+        }
+      );
+    });
 }
 
 function saveCallsignStore() {
@@ -142,6 +205,9 @@ function saveCallsignStore() {
       divisionCounters: Object.fromEntries(divisionCounters.entries()),
       registry: callsignRegistry.slice(0, 300),
       assignedRadios: Object.fromEntries(assignedRadios.entries()),
+      bannedCallsigns: Array.from(bannedCallsigns),
+      blockedMeta: Object.fromEntries(blockedMeta.entries()),
+      claimedAdminCred: adminAuth.getClaimedCred(),
     };
     fs.writeFileSync(CALLSIGN_STORE_PATH, JSON.stringify(payload, null, 2), 'utf8');
   } catch {
@@ -172,24 +238,6 @@ function sanitizeCallsign(raw: unknown): string {
   if (typeof raw !== 'string') return 'OPERATOR';
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9/]/g, '').slice(0, 12);
   return cleaned || 'OPERATOR';
-}
-
-function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
-  const salt = saltHex ?? crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
-  return { salt, hash: derived };
-}
-
-function verifyPasscodeAgainst(candidate: string, expectedPlainOrCred: string | { salt: string; hash: string }): boolean {
-  if (typeof expectedPlainOrCred === 'string') {
-    const a = crypto.createHash('sha256').update(candidate).digest();
-    const b = crypto.createHash('sha256').update(expectedPlainOrCred).digest();
-    return crypto.timingSafeEqual(a, b);
-  }
-  const derived = crypto.scryptSync(candidate, expectedPlainOrCred.salt, 32);
-  const expectedBuf = Buffer.from(expectedPlainOrCred.hash, 'hex');
-  if (derived.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, expectedBuf);
 }
 
 function isSameRoom(a: RemoteStation, b: RemoteStation): boolean {
@@ -313,8 +361,10 @@ function broadcastPropagation() {
 }
 
 const PROPAGATION_REFRESH_MS = 3_600_000;
+let pendingPropagationRefresh: Promise<PropagationConditions> | null = null;
+let lastPropagationSyncedBucket = -1;
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 4000): Promise<unknown> {
+async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -327,73 +377,60 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4000): Promise<unkn
 }
 
 async function refreshHourlyPropagation(): Promise<PropagationConditions> {
-  let sfi: number | undefined;
-  let kIndex: number | undefined;
-  let aIndex: number | undefined;
-
-  try {
-    const [fluxData, kpData] = await Promise.allSettled([
-      fetchJsonWithTimeout('https://services.swpc.noaa.gov/json/f107_cm_flux.json'),
-      fetchJsonWithTimeout('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'),
-    ]);
-
-    if (fluxData.status === 'fulfilled' && Array.isArray(fluxData.value) && fluxData.value.length > 0) {
-      const latest = fluxData.value[fluxData.value.length - 1] as { flux?: number | string };
-      const parsedFlux = Number(latest?.flux);
-      if (Number.isFinite(parsedFlux) && parsedFlux >= 60 && parsedFlux <= 350) {
-        sfi = parsedFlux;
-      }
-    }
-
-    if (kpData.status === 'fulfilled' && Array.isArray(kpData.value) && kpData.value.length > 1) {
-      const latestRow = kpData.value[kpData.value.length - 1];
-      if (Array.isArray(latestRow)) {
-        const parsedKp = Number(latestRow[1]);
-        const parsedA = Number(latestRow[2]);
-        if (Number.isFinite(parsedKp)) kIndex = Math.round(parsedKp);
-        if (Number.isFinite(parsedA)) aIndex = Math.round(parsedA);
-      } else if (latestRow && typeof latestRow === 'object') {
-        const obj = latestRow as { Kp?: number | string; kp?: number | string; a_running?: number | string };
-        const parsedKp = Number(obj.Kp ?? obj.kp);
-        const parsedA = Number(obj.a_running);
-        if (Number.isFinite(parsedKp)) kIndex = Math.round(parsedKp);
-        if (Number.isFinite(parsedA)) aIndex = Math.round(parsedA);
-      }
-    }
-  } catch {
-    // Offline/sandboxed environments fall back smoothly to hourly solar model
+  if (pendingPropagationRefresh) {
+    return pendingPropagationRefresh;
   }
 
-  sharedPropagation = computeHourlyPropagationSnapshot(
-    Date.now(),
-    sfi !== undefined || kIndex !== undefined ? { sfi, kIndex, aIndex } : undefined
-  );
-  broadcastPropagation();
+  pendingPropagationRefresh = (async () => {
+    let parsedLive: ReturnType<typeof parseNoaaSwpcFeeds> | undefined;
+
+    try {
+      const [fluxData, kpData, solarCycleData] = await Promise.allSettled([
+        fetchJsonWithTimeout('https://services.swpc.noaa.gov/json/f107_cm_flux.json'),
+        fetchJsonWithTimeout('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'),
+        fetchJsonWithTimeout('https://services.swpc.noaa.gov/json/solar-cycle/observed-solar-cycle-indices.json'),
+      ]);
+
+      parsedLive = parseNoaaSwpcFeeds({
+        fluxData: fluxData.status === 'fulfilled' ? fluxData.value : undefined,
+        kpData: kpData.status === 'fulfilled' ? kpData.value : undefined,
+        solarCycleData: solarCycleData.status === 'fulfilled' ? solarCycleData.value : undefined,
+      });
+    } catch {
+      // Offline/sandboxed environments fall back smoothly to hourly solar model
+    }
+
+    const nowMs = Date.now();
+    const hasLive =
+      parsedLive !== undefined &&
+      (parsedLive.sfi !== undefined || parsedLive.kIndex !== undefined || parsedLive.ssn !== undefined);
+
+    sharedPropagation = computeHourlyPropagationSnapshot(nowMs, hasLive ? parsedLive : undefined);
+    lastPropagationSyncedBucket = Math.floor(nowMs / 3_600_000);
+    broadcastPropagation();
+    return sharedPropagation;
+  })().finally(() => {
+    pendingPropagationRefresh = null;
+  });
+
+  return pendingPropagationRefresh;
+}
+
+async function ensureFreshHourlyPropagation(): Promise<PropagationConditions> {
+  const nowMs = Date.now();
+  const currentBucket = Math.floor(nowMs / 3_600_000);
+  if (
+    pendingPropagationRefresh ||
+    lastPropagationSyncedBucket !== currentBucket ||
+    isPropagationSnapshotStale(sharedPropagation, nowMs)
+  ) {
+    return refreshHourlyPropagation();
+  }
   return sharedPropagation;
 }
 
-function issueAdminToken(): { token: string; expiresAt: number } {
-  const nonce = crypto.randomBytes(24).toString('hex');
-  const sig = crypto
-    .createHmac('sha256', ADMIN_SESSION_SECRET)
-    .update(`${ADMIN_OPERATOR_CALLSIGN}:${nonce}`)
-    .digest('hex');
-  const token = `${nonce}.${sig}`;
-  const expiresAt = Date.now() + 2 * 60 * 60 * 1000;
-  adminTokens.set(token, { operator: ADMIN_OPERATOR_CALLSIGN, expiresAt });
-  return { token, expiresAt };
-}
-
 function verifyAdminBearer(authHeader: string | undefined): boolean {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const token = authHeader.slice('Bearer '.length).trim();
-  const session = adminTokens.get(token);
-  if (!session) return false;
-  if (Date.now() > session.expiresAt) {
-    adminTokens.delete(token);
-    return false;
-  }
-  return session.operator === ADMIN_OPERATOR_CALLSIGN;
+  return adminAuth.verifyBearer(authHeader);
 }
 
 async function startServer() {
@@ -409,23 +446,28 @@ async function startServer() {
     });
   });
 
-  app.get('/api/propagation', (_req, res) => {
+  app.get('/api/propagation', async (_req, res) => {
+    const conditions = await ensureFreshHourlyPropagation();
+    const nowMs = Date.now();
     res.json({
       conditions: {
-        ...sharedPropagation,
-        nextUpdateUtc: sharedPropagation.nextUpdateUtc ?? getNextTopOfHourUtcLabel(Date.now()),
+        ...conditions,
+        nextUpdateUtc: conditions.nextUpdateUtc ?? getNextTopOfHourUtcLabel(nowMs),
       },
+      voacapEngine: 'ITU-R P.533 / VOACAP',
       refreshIntervalMs: PROPAGATION_REFRESH_MS,
-      nextUpdateInMs: getMsUntilNextUtcHour(Date.now()),
+      nextUpdateInMs: getMsUntilNextUtcHour(nowMs),
     });
   });
 
   app.post('/api/propagation/refresh', async (_req, res) => {
     const conditions = await refreshHourlyPropagation();
+    const nowMs = Date.now();
     res.json({
       conditions,
+      voacapEngine: 'ITU-R P.533 / VOACAP',
       refreshIntervalMs: PROPAGATION_REFRESH_MS,
-      nextUpdateInMs: getMsUntilNextUtcHour(Date.now()),
+      nextUpdateInMs: getMsUntilNextUtcHour(nowMs),
     });
   });
 
@@ -496,8 +538,8 @@ async function startServer() {
       return;
     }
     const assigned = assignedRadios.get(radioId);
-    if (!assigned) {
-      res.json({ assigned: false, record: null });
+    if (!assigned || bannedCallsigns.has(assigned.callsign)) {
+      res.json({ assigned: false, blocked: Boolean(assigned && bannedCallsigns.has(assigned.callsign)), record: null });
       return;
     }
     const countrySpec = getHrCountrySpec(assigned.countryCode);
@@ -547,7 +589,10 @@ async function startServer() {
     const currentCounter = divisionCounters.get(countrySpec.division) ?? 1;
     let candidate = formatHrCallsign(countrySpec.code, currentCounter);
     let nextNum = currentCounter;
-    while (callsignRegistry.some((r) => r.callsign === candidate) && nextNum < 9999) {
+    while (
+      (callsignRegistry.some((r) => r.callsign === candidate) || bannedCallsigns.has(candidate)) &&
+      nextNum < 9999
+    ) {
       nextNum += 1;
       candidate = formatHrCallsign(countrySpec.code, nextNum);
     }
@@ -695,6 +740,10 @@ async function startServer() {
     const body = req.body ?? {};
     const spotter = sanitizeCallsign(body.spotter);
     const dxCall = sanitizeCallsign(body.dxCall);
+    if (bannedCallsigns.has(spotter)) {
+      res.status(403).json({ error: 'This callsign is blocked by ZS1ROM Net Control.' });
+      return;
+    }
     const band = (body.band as BandId) || '20m';
     const frequencyHz = Number(body.frequencyHz) || 14_250_000;
     const mode = (body.mode as RadioMode) || 'USB';
@@ -771,60 +820,50 @@ async function startServer() {
   // ZS1ROM Admin Panel API (Strict Operator + Server-Side Passcode Security)
   // -------------------------------------------------------------------------
   app.get('/api/admin/status', (_req, res) => {
-    const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
-    res.json({
-      requiredOperator: ADMIN_OPERATOR_CALLSIGN,
-      configured: envConfigured || Boolean(claimedAdminCred),
-      requiresSetup: !envConfigured && !claimedAdminCred,
-    });
+    res.json(adminAuth.getStatus());
   });
 
   app.post('/api/admin/setup', (req, res) => {
-    const envPass = process.env.ADMIN_PASSCODE?.trim();
-    if (envPass || claimedAdminCred) {
-      res.status(409).json({ error: 'Admin passcode is already configured.' });
-      return;
-    }
     const body = req.body ?? {};
-    const operator = sanitizeCallsign(body.operatorCallsign);
-    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
-    if (operator !== ADMIN_OPERATOR_CALLSIGN) {
-      res.status(403).json({ error: `Admin panel access is restricted solely to ${ADMIN_OPERATOR_CALLSIGN}.` });
+    const result = adminAuth.setup(body.operatorCallsign, body.passcode);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-    if (passcode.length < 6 || passcode.length > 64) {
-      res.status(400).json({ error: 'Passcode must be between 6 and 64 characters.' });
-      return;
-    }
-    claimedAdminCred = hashPasscode(passcode);
-    const session = issueAdminToken();
-    res.json({ ok: true, operator: ADMIN_OPERATOR_CALLSIGN, ...session });
+    res.json(result);
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  const handleAdminUnlockRequest = (req: express.Request, res: express.Response) => {
     const body = req.body ?? {};
-    const operator = sanitizeCallsign(body.operatorCallsign);
-    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
-
-    if (operator !== ADMIN_OPERATOR_CALLSIGN) {
-      res.status(403).json({ error: `Only ${ADMIN_OPERATOR_CALLSIGN} is authorized to access the admin console.` });
+    const clientKey = req.ip || 'default';
+    const result = adminAuth.login(body.operatorCallsign, body.passcode, clientKey);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
+    res.json(result);
+  };
 
-    const envPass = process.env.ADMIN_PASSCODE?.trim();
-    const expectedCred = envPass || claimedAdminCred;
-    if (!expectedCred) {
-      res.status(412).json({ error: 'Admin passcode not yet initialized. Complete first-run setup.' });
+  app.post('/api/admin/login', handleAdminUnlockRequest);
+  app.post('/api/admin/unlock', handleAdminUnlockRequest);
+
+  app.post('/api/admin/logout', (req, res) => {
+    adminAuth.revokeBearer(req.header('authorization'));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/change-password', (req, res) => {
+    const body = req.body ?? {};
+    const result = adminAuth.changePassword(
+      req.header('authorization'),
+      body.currentPasscode,
+      body.newPasscode
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-
-    if (!passcode || !verifyPasscodeAgainst(passcode, expectedCred)) {
-      res.status(401).json({ error: 'Invalid admin password for ZS1ROM.' });
-      return;
-    }
-
-    const session = issueAdminToken();
-    res.json({ ok: true, operator: ADMIN_OPERATOR_CALLSIGN, ...session });
+    res.json({ ok: true });
   });
 
   app.get('/api/admin/members', (req, res) => {
@@ -837,6 +876,7 @@ async function startServer() {
       activeStations,
       registry: callsignRegistry,
       bannedCallsigns: Array.from(bannedCallsigns),
+      blockedEntries: getBlockedEntries(),
     });
   });
 
@@ -847,29 +887,61 @@ async function startServer() {
     }
     const body = req.body ?? {};
     const targetId = typeof body.stationId === 'string' ? body.stationId : '';
-    const conn = clients.get(targetId);
+    const fallbackCall =
+      typeof body.currentCallsign === 'string' && body.currentCallsign.trim()
+        ? sanitizeCallsign(body.currentCallsign)
+        : '';
+
+    let conn = targetId ? clients.get(targetId) : undefined;
+    if (!conn && fallbackCall) {
+      for (const candidate of clients.values()) {
+        if (candidate.station.callsign === fallbackCall) {
+          conn = candidate;
+          break;
+        }
+      }
+    }
     if (!conn) {
-      res.status(404).json({ error: 'Connected station not found.' });
+      res.status(404).json({ error: 'Connected station is no longer online. Refreshing station list.' });
       return;
     }
 
+    const previousCallsign = conn.station.callsign;
     const nextCallsign =
       typeof body.newCallsign === 'string' && body.newCallsign.trim()
         ? sanitizeCallsign(body.newCallsign)
         : undefined;
     const nextGroupId =
-      typeof body.newGroupId === 'string' && body.newGroupId.trim() ? body.newGroupId.trim() : undefined;
-    const nextBand = typeof body.newBand === 'string' && body.newBand.trim() ? (body.newBand as BandId) : undefined;
+      typeof body.newGroupId === 'string' && body.newGroupId.trim()
+        ? body.newGroupId.trim().slice(0, 32)
+        : undefined;
+    const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
+    const nextBand =
+      typeof body.newBand === 'string' && allowedBands.includes(body.newBand as BandId)
+        ? (body.newBand as BandId)
+        : undefined;
     const nextFreqHz =
-      typeof body.newFrequencyHz === 'number' && Number.isFinite(body.newFrequencyHz)
-        ? body.newFrequencyHz
+      typeof body.newFrequencyHz === 'number' && Number.isFinite(body.newFrequencyHz) && body.newFrequencyHz >= 1_800_000 && body.newFrequencyHz <= 30_000_000
+        ? Math.round(body.newFrequencyHz)
         : undefined;
     const message =
       typeof body.message === 'string' && body.message.trim()
         ? body.message.trim().slice(0, 180)
         : undefined;
 
-    if (nextCallsign) conn.station.callsign = nextCallsign;
+    if (nextCallsign && nextCallsign !== previousCallsign) {
+      conn.station.callsign = nextCallsign;
+      const regEntry = callsignRegistry.find((r) => r.callsign === previousCallsign);
+      if (regEntry && previousCallsign !== ADMIN_OPERATOR_CALLSIGN) {
+        regEntry.callsign = nextCallsign;
+      }
+      for (const [rid, ident] of assignedRadios.entries()) {
+        if (ident.callsign === previousCallsign && previousCallsign !== ADMIN_OPERATOR_CALLSIGN) {
+          assignedRadios.set(rid, { ...ident, callsign: nextCallsign });
+        }
+      }
+      saveCallsignStore();
+    }
     if (nextGroupId) conn.station.groupId = nextGroupId;
     if (nextBand) conn.station.band = nextBand;
     if (nextFreqHz) conn.station.frequencyHz = nextFreqHz;
@@ -893,81 +965,206 @@ async function startServer() {
     res.json({ ok: true, station: conn.station });
   });
 
-  app.post('/api/admin/remove', (req, res) => {
+  app.post('/api/admin/announce', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
       res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
       return;
     }
     const body = req.body ?? {};
-    const targetId = typeof body.stationId === 'string' ? body.stationId : '';
-    const targetCall = typeof body.callsign === 'string' ? sanitizeCallsign(body.callsign) : '';
-    const banCall = Boolean(body.banCallsign);
-    const reason =
-      typeof body.reason === 'string' && body.reason.trim()
-        ? body.reason.trim().slice(0, 120)
-        : 'Removed by ZS1ROM Net Control';
+    const message = typeof body.message === 'string' ? body.message.trim().slice(0, 180) : '';
+    const targetGroupId =
+      typeof body.groupId === 'string' && body.groupId.trim() && body.groupId !== 'all'
+        ? body.groupId.trim()
+        : null;
+    if (!message) {
+      res.status(400).json({ error: 'Bulletin message is required.' });
+      return;
+    }
+
+    let deliveredCount = 0;
+    const payload = JSON.stringify({
+      type: 'admin:assist',
+      fromAdmin: ADMIN_OPERATOR_CALLSIGN,
+      message,
+      timestampUtc: nowUtcLabel(),
+    });
+    for (const conn of clients.values()) {
+      if (conn.ws.readyState !== WebSocket.OPEN) continue;
+      if (targetGroupId && conn.station.groupId !== targetGroupId) continue;
+      conn.ws.send(payload);
+      deliveredCount += 1;
+    }
+
+    res.json({ ok: true, deliveredCount });
+  });
+
+  const handleAdminRemoveOrBlock = (
+    req: express.Request,
+    res: express.Response,
+    forcedMode?: 'block'
+  ) => {
+    if (!verifyAdminBearer(req.header('authorization'))) {
+      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawStationId = typeof body.stationId === 'string' ? body.stationId.trim() : '';
+    const connectedById = rawStationId ? clients.get(rawStationId) : undefined;
+    const validated = validateModerationRequest(
+      forcedMode ? { ...body, mode: forcedMode, banCallsign: true } : body,
+      connectedById?.station.callsign
+    );
+    if (!validated.ok) {
+      res.status(validated.status).json({ error: validated.error });
+      return;
+    }
+
+    const { mode, stationId: targetId, callsign: targetCall, reason } = validated;
+    const shouldDeleteRegistry = mode === 'remove' || mode === 'block';
+    const shouldBlock = mode === 'block';
 
     let removedCount = 0;
+    let registryRemoved = false;
+    let storeDirty = false;
+
+    const disconnectClient = (id: string, conn: ClientConnection) => {
+      if (conn.station.callsign === ADMIN_OPERATOR_CALLSIGN) return;
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        conn.ws.send(JSON.stringify({ type: 'admin:removed', reason, blocked: shouldBlock }));
+        conn.ws.close(4003, reason);
+      }
+      clients.delete(id);
+      removedCount += 1;
+    };
 
     if (targetId && clients.has(targetId)) {
       const conn = clients.get(targetId)!;
-      if (conn.station.callsign !== ADMIN_OPERATOR_CALLSIGN) {
-        if (banCall) bannedCallsigns.add(conn.station.callsign);
-        if (conn.ws.readyState === WebSocket.OPEN) {
-          conn.ws.send(JSON.stringify({ type: 'admin:removed', reason }));
-          conn.ws.close(4003, reason);
-        }
-        clients.delete(targetId);
-        removedCount += 1;
-      }
+      disconnectClient(targetId, conn);
     }
 
-    if (targetCall && targetCall !== ADMIN_OPERATOR_CALLSIGN) {
-      if (banCall) bannedCallsigns.add(targetCall);
+    if (targetCall) {
       for (const [id, conn] of clients.entries()) {
         if (conn.station.callsign === targetCall) {
-          if (conn.ws.readyState === WebSocket.OPEN) {
-            conn.ws.send(JSON.stringify({ type: 'admin:removed', reason }));
-            conn.ws.close(4003, reason);
-          }
-          clients.delete(id);
-          removedCount += 1;
+          disconnectClient(id, conn);
         }
       }
-      const regIdx = callsignRegistry.findIndex((r) => r.callsign === targetCall);
-      if (regIdx >= 0) callsignRegistry.splice(regIdx, 1);
+
+      if (shouldBlock) {
+        bannedCallsigns.add(targetCall);
+        blockedMeta.set(targetCall, {
+          callsign: targetCall,
+          reason,
+          blockedAt: nowUtcLabel(),
+          blockedBy: ADMIN_OPERATOR_CALLSIGN,
+        });
+        storeDirty = true;
+      }
+
+      if (shouldDeleteRegistry) {
+        for (let i = callsignRegistry.length - 1; i >= 0; i -= 1) {
+          if (callsignRegistry[i].callsign === targetCall) {
+            callsignRegistry.splice(i, 1);
+            registryRemoved = true;
+            storeDirty = true;
+          }
+        }
+        for (const [rid, ident] of assignedRadios.entries()) {
+          if (ident.callsign === targetCall) {
+            assignedRadios.delete(rid);
+            registryRemoved = true;
+            storeDirty = true;
+          }
+        }
+      }
     }
 
+    if (storeDirty) {
+      saveCallsignStore();
+    }
     broadcastAllStations();
-    res.json({ ok: true, removedCount });
-  });
+    res.json({
+      ok: true,
+      mode,
+      callsign: targetCall,
+      removedCount,
+      registryRemoved,
+      blocked: shouldBlock,
+      bannedCallsigns: Array.from(bannedCallsigns),
+      blockedEntries: getBlockedEntries(),
+    });
+  };
+
+  app.post('/api/admin/remove', (req, res) => handleAdminRemoveOrBlock(req, res));
+  app.post('/api/admin/block', (req, res) => handleAdminRemoveOrBlock(req, res, 'block'));
 
   app.post('/api/admin/unban', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
       res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
       return;
     }
-    const call = typeof req.body?.callsign === 'string' ? sanitizeCallsign(req.body.callsign) : '';
-    if (call) bannedCallsigns.delete(call);
-    res.json({ ok: true, bannedCallsigns: Array.from(bannedCallsigns) });
+    const call = normalizeTargetCallsign(req.body?.callsign);
+    if (!call) {
+      res.status(400).json({ error: 'Callsign is required to restore.' });
+      return;
+    }
+    const removedBan = bannedCallsigns.delete(call);
+    const removedMeta = blockedMeta.delete(call);
+    if (removedBan || removedMeta) {
+      saveCallsignStore();
+    }
+    res.json({
+      ok: true,
+      callsign: call,
+      bannedCallsigns: Array.from(bannedCallsigns),
+      blockedEntries: getBlockedEntries(),
+    });
   });
 
+  const httpServer = http.createServer(app);
+
   if (!IS_PROD) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: hmrDisabled ? false : true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else if (
+            filePath.endsWith(`${path.sep}sw.js`) ||
+            filePath.endsWith(`${path.sep}registerSW.js`)
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (req, socket, head) => {
+    const pathname = (req.url ?? '').split('?')[0];
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    }
+  });
 
   wss.on('connection', (ws) => {
     const clientId = `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1064,6 +1261,7 @@ async function startServer() {
         conn.station = next;
         broadcastAllStations();
       } else if (msgType === 'voip:audio') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.pcm16 !== 'string' || msg.pcm16.length > 32_768) return;
         const nowMs = Date.now();
         if (!conn.lastRfActivityAt || nowMs - conn.lastRfActivityAt >= 220) {
@@ -1087,6 +1285,7 @@ async function startServer() {
           rms: typeof msg.rms === 'number' ? msg.rms : 0.15,
         });
       } else if (msgType === 'cw:tx') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.text !== 'string') return;
         relayBandRfActivity(clientId, conn.station, {
           mode: 'CW',
@@ -1103,6 +1302,7 @@ async function startServer() {
           text: msg.text.slice(0, 80),
         });
       } else if (msgType === 'rtty:tx') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.text !== 'string') return;
         const clean = sanitizeRttyText(msg.text);
         if (!clean) return;
@@ -1127,6 +1327,7 @@ async function startServer() {
           timestampUtc: nowUtcLabel(),
         });
       } else if (msgType === 'jtty:tx') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.text !== 'string') return;
         const clean = sanitizeJttyText(msg.text);
         if (!clean) return;
@@ -1151,6 +1352,7 @@ async function startServer() {
           timestampUtc: nowUtcLabel(),
         });
       } else if (msgType === 'ft8:tx') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.message !== 'string') return;
         const clean = sanitizeFt8Message(msg.message);
         if (!clean) return;
@@ -1159,7 +1361,7 @@ async function startServer() {
         relayBandRfActivity(clientId, conn.station, {
           mode: 'FT8',
           audioOffsetHz: audioFreqHz,
-          durationMs: 4400,
+          durationMs: 12640,
         });
         relayToRoomPeers(
           clientId,
@@ -1179,6 +1381,7 @@ async function startServer() {
           { requireFreqAndProp: true, maxFreqDeltaHz: 3000, weakSignalDigital: true }
         );
       } else if (msgType === 'sstv:tx') {
+        if (bannedCallsigns.has(conn.station.callsign)) return;
         if (typeof msg.pixelsBase64 !== 'string' || msg.pixelsBase64.length > 65_536) return;
         const width = typeof msg.width === 'number' ? Math.min(160, Math.max(16, msg.width)) : 128;
         const height = typeof msg.height === 'number' ? Math.min(120, Math.max(16, msg.height)) : 96;
@@ -1204,8 +1407,14 @@ async function startServer() {
         if (msg.conditions && typeof msg.conditions === 'object') {
           const c = msg.conditions as Partial<PropagationConditions>;
           const nowMs = Date.now();
+          const nextSfi =
+            typeof c.sfi === 'number' ? Math.max(65, Math.min(250, c.sfi)) : sharedPropagation.sfi;
           sharedPropagation = {
-            sfi: typeof c.sfi === 'number' ? Math.max(65, Math.min(250, c.sfi)) : sharedPropagation.sfi,
+            sfi: nextSfi,
+            ssn:
+              typeof c.ssn === 'number' && Number.isFinite(c.ssn)
+                ? Math.round(Math.max(0, Math.min(260, c.ssn)))
+                : ssnFromSfi(nextSfi),
             kIndex: typeof c.kIndex === 'number' ? Math.max(0, Math.min(9, c.kIndex)) : sharedPropagation.kIndex,
             aIndex: typeof c.aIndex === 'number' ? Math.max(0, Math.min(400, c.aIndex)) : sharedPropagation.aIndex,
             auroraActive: typeof c.auroraActive === 'boolean' ? c.auroraActive : sharedPropagation.auroraActive,
@@ -1229,7 +1438,7 @@ async function startServer() {
     });
   });
 
-  // Initial solar/propagation sync + UTC top-of-hour global auto-update scheduler
+  // Initial NOAA SWPC + VOACAP propagation sync + UTC top-of-hour global auto-update scheduler
   void refreshHourlyPropagation();
   const scheduleNextHourlyPropagation = () => {
     const delayMs = getMsUntilNextUtcHour(Date.now()) + 1000;
@@ -1241,6 +1450,16 @@ async function startServer() {
     timer.unref?.();
   };
   scheduleNextHourlyPropagation();
+
+  // Drift/sleep-proof 60s watchdog ensures hourly propagation never misses a UTC hour boundary
+  const hourlyWatchdog = setInterval(() => {
+    const nowMs = Date.now();
+    const currentBucket = Math.floor(nowMs / 3_600_000);
+    if (lastPropagationSyncedBucket !== currentBucket || isPropagationSnapshotStale(sharedPropagation, nowMs)) {
+      void refreshHourlyPropagation();
+    }
+  }, 60_000);
+  hourlyWatchdog.unref?.();
 
   const clusterPruneTimer = setInterval(() => {
     pruneServerClusterSpots();

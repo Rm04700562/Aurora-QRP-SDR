@@ -9,6 +9,8 @@ import {
   computeNotchRfOffsetHz,
   computePassbandOffsetsHz,
   frequencyHzToPixelX,
+  getAlternateSpanKhzForBandAndMode,
+  getDefaultSpanKhzForBandAndMode,
   getEffectiveSpanHz,
   getWaterfallPlotWidth,
   pixelXToFrequencyHz,
@@ -18,6 +20,7 @@ import {
   WATERFALL_BINS,
   WATERFALL_PLOT_LEFT,
   WATERFALL_PLOT_RIGHT,
+  WATERFALL_SPAN_OPTIONS_KHZ,
   WaterfallPaletteId,
   WaterfallSignalBurst,
 } from '../radio/waterfall';
@@ -88,6 +91,8 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
   isPoweredOn = true,
   isActive = true,
 }) => {
+  const scopePaneRef = useRef<HTMLDivElement | null>(null);
+  const wfPaneRef = useRef<HTMLDivElement | null>(null);
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const waterfallCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -214,6 +219,41 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
       wfEl.removeEventListener('wheel', handleWheel);
     };
   }, []);
+
+  // Dynamically size both canvas backing stores to fill their flex panes crisply without stretching
+  useEffect(() => {
+    const scopePane = scopePaneRef.current;
+    const wfPane = wfPaneRef.current;
+    const scopeEl = scopeCanvasRef.current;
+    const wfEl = waterfallCanvasRef.current;
+    if (!scopePane || !wfPane || !scopeEl || !wfEl) return;
+
+    const syncCanvasSizes = () => {
+      const targetW = Math.round(scopePane.clientWidth);
+      const targetScopeH = Math.round(scopePane.clientHeight);
+      const targetWfH = Math.round(wfPane.clientHeight);
+      if (targetW < 80 || targetScopeH < 40 || targetWfH < 32) return;
+
+      const clampedW = Math.max(320, targetW);
+      const clampedScopeH = Math.max(88, targetScopeH);
+      const clampedWfH = Math.max(60, targetWfH);
+
+      if (Math.abs(scopeEl.width - clampedW) >= 2 || wfEl.width !== scopeEl.width) {
+        scopeEl.width = clampedW;
+        wfEl.width = clampedW;
+      }
+      if (Math.abs(scopeEl.height - clampedScopeH) >= 2) scopeEl.height = clampedScopeH;
+      if (Math.abs(wfEl.height - clampedWfH) >= 2) wfEl.height = clampedWfH;
+    };
+
+    syncCanvasSizes();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncCanvasSizes);
+    observer.observe(scopePane);
+    observer.observe(wfPane);
+    return () => observer.disconnect();
+  }, [isActive]);
 
   useEffect(() => {
     let rafId = 0;
@@ -368,7 +408,9 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
         sCtx.lineTo(x, H - 15);
         sCtx.stroke();
         sCtx.fillStyle = '#8faac7';
-        sCtx.fillText(fMhz.toFixed(3), x - 18, H - 3);
+        const label = effectiveSpanHz <= 10_000 ? fMhz.toFixed(4) : fMhz.toFixed(3);
+        const labelOffset = effectiveSpanHz <= 10_000 ? 22 : 18;
+        sCtx.fillText(label, x - labelOffset, H - 3);
       }
 
       // Passband filter skirt shading (asymmetric for USB/LSB/FT8/SSTV, symmetric for CW/RTTY/AM/FM)
@@ -666,10 +708,11 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
             onChange={(e) => onChangeSpanKhz(Number(e.target.value))}
             className="px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] font-mono-tabular text-[11px] text-slate-200 cursor-pointer"
           >
-            <option value={10}>Span: 10 kHz</option>
-            <option value={25}>Span: 25 kHz</option>
-            <option value={50}>Span: 50 kHz</option>
-            <option value={100}>Span: 100 kHz</option>
+            {WATERFALL_SPAN_OPTIONS_KHZ.map((khz) => (
+              <option key={khz} value={khz}>
+                Span: {khz} kHz
+              </option>
+            ))}
           </select>
 
           <label className="sr-only" htmlFor="scope-zoom-select">
@@ -721,42 +764,53 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onChangeSpanKhz(spanKhz === 50 ? 25 : 50)}
+            onClick={() => {
+              const defaultSpan = getDefaultSpanKhzForBandAndMode(band, mode);
+              const altSpan = getAlternateSpanKhzForBandAndMode(band, mode);
+              onChangeSpanKhz(spanKhz === defaultSpan ? altSpan : defaultSpan);
+            }}
             className="p-0.5 rounded border border-[#24364d] bg-[#0a1019] text-slate-300 hover:border-sky-400 cursor-pointer"
             aria-label="Toggle Span Width"
-            title="Toggle 25 kHz / 50 kHz span"
+            title={`Toggle ${getDefaultSpanKhzForBandAndMode(band, mode)} kHz (${band} ${mode}) / ${getAlternateSpanKhzForBandAndMode(band, mode)} kHz span`}
           >
             <Maximize2 className="w-3 h-3" />
           </button>
         </div>
       </div>
 
-      {/* Spectrum & Waterfall Canvases */}
-      <div className="border border-[#1c2c40] rounded overflow-hidden bg-[#060c16] flex-1 flex flex-col">
-        <canvas
-          ref={scopeCanvasRef}
-          width={680}
-          height={88}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onPointerLeave={handlePointerLeave}
-          data-testid="spectrum-scope-canvas"
-          className="w-full h-[84px] block cursor-crosshair touch-none select-none"
-        />
-        <canvas
-          ref={waterfallCanvasRef}
-          width={680}
-          height={62}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onPointerLeave={handlePointerLeave}
-          data-testid="waterfall-canvas"
-          className="w-full h-[60px] block border-t border-[#162538] cursor-crosshair touch-none select-none"
-        />
+      {/* Spectrum & Waterfall Canvases — fill 100% of available block */}
+      <div className="border border-[#1c2c40] rounded overflow-hidden bg-[#060c16] flex-1 min-h-[164px] flex flex-col">
+        <div ref={scopePaneRef} className="relative flex-[54_1_0%] min-h-[92px] w-full overflow-hidden">
+          <canvas
+            ref={scopeCanvasRef}
+            width={680}
+            height={110}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={handlePointerLeave}
+            data-testid="spectrum-scope-canvas"
+            className="absolute inset-0 w-full h-full block cursor-crosshair touch-none select-none"
+          />
+        </div>
+        <div
+          ref={wfPaneRef}
+          className="relative flex-[46_1_0%] min-h-[72px] w-full overflow-hidden border-t border-[#162538]"
+        >
+          <canvas
+            ref={waterfallCanvasRef}
+            width={680}
+            height={94}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={handlePointerLeave}
+            data-testid="waterfall-canvas"
+            className="absolute inset-0 w-full h-full block cursor-crosshair touch-none select-none"
+          />
+        </div>
       </div>
     </div>
   );

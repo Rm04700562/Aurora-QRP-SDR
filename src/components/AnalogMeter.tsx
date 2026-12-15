@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 interface AnalogMeterProps {
   label: string;
@@ -29,6 +29,7 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
   alertRed = false,
   testId,
 }) => {
+  const uid = useId().replace(/:/g, '');
   const clamped = Math.max(0, Math.min(1, normalized));
   const startDeg = -146;
   const endDeg = -34;
@@ -68,10 +69,11 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
     ? '#fbbf24'
     : accent === 'emerald'
     ? '#34d399'
-    : '#38bdf8';
+    : '#7dd3fc';
 
-  const gradId = `vintage-dial-${label.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
-  const clipId = `vintage-clip-${label.replace(/[^a-z0-9]/gi, '').toLowerCase()}`;
+  const gradId = `meter-dial-${uid}`;
+  const lampId = `meter-lamp-${uid}`;
+  const clipId = `meter-clip-${uid}`;
   const subTickCount = Math.max(12, (ticks.length - 1) * 4);
   const legendText = (dialLegend ?? shortLabel ?? label).toUpperCase();
   const footerLabel = shortLabel ?? label;
@@ -80,19 +82,26 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
     <div
       data-testid={testId}
       data-alert={isRedAlert ? 'red' : 'normal'}
+      data-backlight={isPoweredOn ? (isRedAlert ? 'red-alert' : 'light-blue') : 'off'}
       data-normalized={clamped.toFixed(3)}
       data-needle-deg={currentDeg.toFixed(1)}
       className={`rounded-md border p-1 flex flex-col items-center justify-between min-w-0 transition-colors duration-200 ${
         isRedAlert
           ? 'bg-[#26090e] border-red-500 shadow-[0_0_12px_rgba(239,68,68,0.34),inset_0_1px_0_rgba(248,113,113,0.22)]'
+          : isPoweredOn
+          ? 'bg-[#09121e] border-sky-400/45 shadow-[0_0_12px_rgba(125,211,252,0.18),inset_0_1px_0_rgba(186,230,253,0.16)]'
           : 'bg-[#0a0f17] border-[#233245] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
       }`}
       title={subtitle}
     >
-      {/* Classic Recessed Bakelite / Steel Meter Window */}
+      {/* Classic Recessed Illuminated Meter Window */}
       <div
-        className={`w-full relative rounded border p-0.5 shadow-[inset_0_2px_6px_rgba(0,0,0,0.85)] overflow-hidden transition-colors duration-200 ${
-          isRedAlert ? 'border-red-500/80 bg-[#2d0c13]' : 'border-[#2c3b4f] bg-[#131922]'
+        className={`w-full relative rounded border p-0.5 overflow-hidden transition-colors duration-200 ${
+          isRedAlert
+            ? 'border-red-500/80 bg-[#2d0c13] shadow-[inset_0_2px_6px_rgba(0,0,0,0.85)]'
+            : isPoweredOn
+            ? 'border-sky-300/60 bg-[#0d2236] shadow-[inset_0_2px_6px_rgba(2,18,36,0.75),0_0_10px_rgba(125,211,252,0.28)]'
+            : 'border-[#2c3b4f] bg-[#131922] shadow-[inset_0_2px_6px_rgba(0,0,0,0.85)]'
         }`}
       >
         <span className="w-1 h-1 rounded-full bg-[#475569] border border-[#1e293b] absolute top-1 left-1 z-10 pointer-events-none" />
@@ -118,12 +127,18 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
                 </>
               ) : (
                 <>
-                  <stop offset="0%" stopColor="#efe2be" />
-                  <stop offset="48%" stopColor="#f7edd2" />
-                  <stop offset="100%" stopColor="#dfc58e" />
+                  <stop offset="0%" stopColor="#bae6fd" />
+                  <stop offset="42%" stopColor="#e0f2fe" />
+                  <stop offset="78%" stopColor="#bae6fd" />
+                  <stop offset="100%" stopColor="#7dd3fc" />
                 </>
               )}
             </linearGradient>
+            <radialGradient id={lampId} cx="50%" cy="42%" r="62%" fx="50%" fy="36%">
+              <stop offset="0%" stopColor="#f0f9ff" stopOpacity="0.72" />
+              <stop offset="55%" stopColor="#bae6fd" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#0284c7" stopOpacity="0.18" />
+            </radialGradient>
             <clipPath id={clipId}>
               <rect x="6" y="4" width="188" height="90" rx="5" />
             </clipPath>
@@ -136,24 +151,29 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
             height="90"
             rx="5"
             fill={`url(#${gradId})`}
-            stroke={isRedAlert ? '#7f1d1d' : '#1e242d'}
+            stroke={isRedAlert ? '#7f1d1d' : isPoweredOn ? '#0c4a6e' : '#1e242d'}
             strokeWidth="2"
           />
 
           <g clipPath={`url(#${clipId})`}>
-            <rect x="6" y="4" width="188" height="9" fill="rgba(0,0,0,0.14)" />
+            {/* Soft diffused light blue backlight lamp bloom */}
+            {isPoweredOn && !isRedAlert && (
+              <rect x="6" y="4" width="188" height="90" fill={`url(#${lampId})`} />
+            )}
+
+            <rect x="6" y="4" width="188" height="9" fill="rgba(7,26,46,0.16)" />
 
             <path
               d={arcPath(startDeg, dangerDeg, r - 8)}
               fill="none"
-              stroke={!isPoweredOn ? '#475569' : isRedAlert ? '#450a0a' : '#1e293b'}
+              stroke={!isPoweredOn ? '#475569' : isRedAlert ? '#450a0a' : '#0c2340'}
               strokeWidth="2.2"
             />
 
             <path
               d={arcPath(dangerDeg, endDeg, r - 8)}
               fill="none"
-              stroke={!isPoweredOn ? '#5b3036' : isRedAlert ? '#7f1d1d' : '#b91c1c'}
+              stroke={!isPoweredOn ? '#5b3036' : isRedAlert ? '#7f1d1d' : '#dc2626'}
               strokeWidth="3.0"
             />
 
@@ -176,8 +196,8 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
                       : isRedAlert
                       ? '#450a0a'
                       : isDanger
-                      ? '#b91c1c'
-                      : '#334155'
+                      ? '#dc2626'
+                      : '#1e3a5f'
                   }
                   strokeWidth="0.9"
                 />
@@ -204,8 +224,8 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
                         : isRedAlert
                         ? '#450a0a'
                         : isDanger
-                        ? '#b91c1c'
-                        : '#0f172a'
+                        ? '#dc2626'
+                        : '#082f49'
                     }
                     strokeWidth="1.6"
                   />
@@ -220,8 +240,8 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
                         : isRedAlert
                         ? '#450a0a'
                         : isDanger
-                        ? '#991b1b'
-                        : '#0f172a'
+                        ? '#b91c1c'
+                        : '#082f49'
                     }
                     fontSize="8.4"
                     fontWeight="700"
@@ -238,7 +258,7 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
               x={cx}
               y={53}
               textAnchor="middle"
-              fill={!isPoweredOn ? '#64748b' : isRedAlert ? '#450a0a' : '#475569'}
+              fill={!isPoweredOn ? '#64748b' : isRedAlert ? '#450a0a' : '#0c4a6e'}
               fontSize="7.8"
               fontWeight="700"
               letterSpacing="1.1"
@@ -261,7 +281,7 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
                 y1={cy + 2}
                 x2={cx + 2}
                 y2={cy - (r + 1.5)}
-                stroke="rgba(0,0,0,0.22)"
+                stroke="rgba(7,26,46,0.22)"
                 strokeWidth="2.4"
                 strokeLinecap="round"
               />
@@ -269,8 +289,8 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
               {/* Mechanical tapered needle */}
               <polygon
                 points={`${(cx - 2.1).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy - (r + 2)).toFixed(1)} ${(cx + 2.1).toFixed(1)},${cy.toFixed(1)}`}
-                fill={!isPoweredOn ? '#64748b' : isRedAlert ? '#fef2f2' : '#c2410c'}
-                stroke={!isPoweredOn ? '#475569' : isRedAlert ? '#450a0a' : '#7c2d12'}
+                fill={!isPoweredOn ? '#64748b' : isRedAlert ? '#fef2f2' : '#dc2626'}
+                stroke={!isPoweredOn ? '#475569' : isRedAlert ? '#450a0a' : '#7f1d1d'}
                 strokeWidth={isRedAlert ? '0.8' : '0.5'}
               />
             </g>
@@ -278,8 +298,8 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
             {/* Lower Bakelite Pivot Escutcheon & Screw */}
             <path
               d="M 68 94 A 34 34 0 0 1 132 94 Z"
-              fill={isRedAlert ? '#2b090f' : '#141921'}
-              stroke={isRedAlert ? '#991b1b' : '#334155'}
+              fill={isRedAlert ? '#2b090f' : '#0f1b29'}
+              stroke={isRedAlert ? '#991b1b' : isPoweredOn ? '#0369a1' : '#334155'}
               strokeWidth="1"
             />
             <circle cx={cx} cy={90} r="4.5" fill="#94a3b8" stroke="#1e293b" strokeWidth="1.2" />
@@ -292,7 +312,7 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
       <div className="w-full flex items-center justify-between gap-1 px-1 pt-0.5 leading-none">
         <span
           className={`text-[9px] font-display font-semibold uppercase tracking-wider truncate ${
-            isRedAlert ? 'text-red-300' : 'text-slate-400'
+            isRedAlert ? 'text-red-300' : isPoweredOn ? 'text-sky-200/80' : 'text-slate-500'
           }`}
         >
           {footerLabel}

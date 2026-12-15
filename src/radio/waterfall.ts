@@ -39,7 +39,7 @@ export interface SpectrumSampleInput {
   stations: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
   bursts?: WaterfallSignalBurst[];
   toneTelemetry?: {
-    mode: 'IDLE' | 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8';
+    mode: 'IDLE' | 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8' | 'DIGITAL';
     markActive: boolean;
     freqHz: number;
   };
@@ -106,8 +106,10 @@ export function collectVisibleSignalMarkers(
     for (const burst of input.bursts) {
       if (burst.isSelf || burst.band !== input.band || burst.expiresAtMs <= input.nowMs) continue;
       const rfTargetHz =
-        burst.mode === 'FT8' || burst.mode === 'DIGITAL'
+        burst.mode === 'FT8'
           ? burst.frequencyHz + (burst.audioOffsetHz ?? 1250)
+          : burst.mode === 'DIGITAL'
+          ? burst.frequencyHz + (burst.audioOffsetHz ?? 1000)
           : burst.frequencyHz;
       const x = frequencyHzToPixelX(
         rfTargetHz,
@@ -127,6 +129,112 @@ export function collectVisibleSignalMarkers(
 
 export function getWaterfallPlotWidth(canvasWidth: number): number {
   return Math.max(1, canvasWidth - WATERFALL_PLOT_LEFT - WATERFALL_PLOT_RIGHT);
+}
+
+export const WATERFALL_SPAN_OPTIONS_KHZ = [5, 10, 25, 50, 100, 200] as const;
+
+export function getDefaultSpanKhzForBand(band: BandId): number {
+  switch (band) {
+    case '10m':
+      return 100;
+    case '15m':
+    case '80m':
+      return 50;
+    case '12m':
+    case '17m':
+    case '20m':
+    case '40m':
+    case '160m':
+      return 25;
+    case '30m':
+    case '60m':
+      return 10;
+    default:
+      return 25;
+  }
+}
+
+export function getMaxSpanKhzForBand(band: BandId): number {
+  switch (band) {
+    case '10m':
+      return 200;
+    case '15m':
+    case '20m':
+    case '40m':
+    case '80m':
+      return 100;
+    case '12m':
+    case '17m':
+    case '160m':
+      return 50;
+    case '30m':
+    case '60m':
+      return 25;
+    default:
+      return 100;
+  }
+}
+
+export function getDefaultSpanKhzForMode(mode: RadioMode): number {
+  switch (mode) {
+    case 'FT8':
+      return 5;
+    case 'CW':
+    case 'RTTY':
+    case 'DIGITAL':
+    case 'SSTV':
+      return 10;
+    case 'LSB':
+    case 'USB':
+      return 25;
+    case 'AM':
+      return 50;
+    case 'FM':
+      return 100;
+    default:
+      return 25;
+  }
+}
+
+/**
+ * Computes the appropriate waterfall span (kHz) for the active amateur band and operating mode.
+ * Narrow digital/CW modes stay tightly zoomed across all bands, while voice modes scale with
+ * each band's actual frequency allocation width and never exceed a practical slice of the band.
+ */
+export function getDefaultSpanKhzForBandAndMode(band: BandId, mode: RadioMode): number {
+  if (mode === 'FT8') return 5;
+  if (mode === 'CW' || mode === 'RTTY' || mode === 'DIGITAL' || mode === 'SSTV') return 10;
+
+  const bandBase = getDefaultSpanKhzForBand(band);
+  const bandMax = getMaxSpanKhzForBand(band);
+
+  if (mode === 'LSB' || mode === 'USB') {
+    return bandBase;
+  }
+
+  if (mode === 'AM') {
+    const desired = bandBase <= 10 ? 25 : bandBase === 25 ? 50 : 100;
+    return Math.min(desired, bandMax);
+  }
+
+  if (mode === 'FM') {
+    return bandMax;
+  }
+
+  return bandBase;
+}
+
+export function getAlternateSpanKhzForBandAndMode(band: BandId, mode: RadioMode): number {
+  const defaultSpan = getDefaultSpanKhzForBandAndMode(band, mode);
+  const bandMax = getMaxSpanKhzForBand(band);
+  const idx = (WATERFALL_SPAN_OPTIONS_KHZ as readonly number[]).indexOf(defaultSpan);
+  if (defaultSpan < bandMax && idx >= 0 && idx + 1 < WATERFALL_SPAN_OPTIONS_KHZ.length) {
+    return Math.min(WATERFALL_SPAN_OPTIONS_KHZ[idx + 1], bandMax);
+  }
+  if (idx > 0) {
+    return WATERFALL_SPAN_OPTIONS_KHZ[idx - 1];
+  }
+  return WATERFALL_SPAN_OPTIONS_KHZ[1];
 }
 
 export function getEffectiveSpanHz(spanKhz: number, zoom: number): number {
@@ -336,10 +444,18 @@ export function modeSpectralShape(
     );
   }
 
-  if (mode === 'FT8' || mode === 'DIGITAL') {
+  if (mode === 'FT8') {
     const toneCenter = options?.audioOffsetHz ?? 1250;
     const d = Math.abs(signedOffsetHz - toneCenter);
     const width = Math.max(46, minK);
+    return d < width * 3.5 ? Math.exp(-Math.pow(d / width, 2)) : 0;
+  }
+
+  if (mode === 'DIGITAL') {
+    // BPSK31 narrow ~31.25 Hz carrier centered at 1000 Hz USB baseband
+    const toneCenter = options?.audioOffsetHz ?? 1000;
+    const d = Math.abs(signedOffsetHz - toneCenter);
+    const width = Math.max(32, minK);
     return d < width * 3.5 ? Math.exp(-Math.pow(d / width, 2)) : 0;
   }
 
@@ -507,6 +623,8 @@ export function synthesizeSpectrumSlice(input: SpectrumSampleInput): Float32Arra
         input.mode === 'FT8' || input.mode === 'DIGITAL'
           ? hasTelemetry && input.toneTelemetry!.freqHz > 0
             ? input.toneTelemetry!.freqHz
+            : input.mode === 'DIGITAL'
+            ? 1000
             : 1250
           : undefined;
       const shape = modeSpectralShape(

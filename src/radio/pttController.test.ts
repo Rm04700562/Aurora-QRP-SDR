@@ -5,14 +5,18 @@ import {
   beginPttHold,
   beginPttLatch,
   canCaptureAudio,
+  completeSingleFrameDigitalTx,
   createStartupPttMicState,
   endAutomatedTx,
   endPttHold,
   getMicBadgeVisual,
   INITIAL_PTT_MIC_STATE,
   PttStopReason,
+  resolveAudioButtonState,
+  resolveAudioToggleAction,
   resolvePttMicStart,
   setPowerState,
+  shouldAutoStopModeAfterSingleTx,
   STARTUP_TRANSCEIVER_STATE,
   togglePttLatch,
 } from './pttController';
@@ -180,3 +184,58 @@ test('transceiver powers ON with audio enabled and RX mic off on startup', () =>
   assert.equal(startupPtt.micCapturing, false);
   assert.equal(canCaptureAudio(startupPtt), false);
 });
+
+test('browser autoplay startup audio state unlocks on click instead of muting when AudioContext is suspended', () => {
+  // Fresh browser load: powered ON, audioEnabled=true, but browser suspended AudioContext
+  assert.equal(resolveAudioButtonState(true, true, false), 'needs-gesture');
+  assert.deepEqual(resolveAudioToggleAction(true, true, false), {
+    nextAudioEnabled: true,
+    shouldUnlock: true,
+  });
+
+  // Once browser AudioContext is running: shows On, and clicking mutes cleanly
+  assert.equal(resolveAudioButtonState(true, true, true), 'on');
+  assert.deepEqual(resolveAudioToggleAction(true, true, true), {
+    nextAudioEnabled: false,
+    shouldUnlock: false,
+  });
+
+  // When muted: clicking re-enables and unlocks
+  assert.equal(resolveAudioButtonState(true, false, true), 'muted');
+  assert.deepEqual(resolveAudioToggleAction(true, false, false), {
+    nextAudioEnabled: true,
+    shouldUnlock: true,
+  });
+
+  // When powered OFF: shows off and clicking is a no-op
+  assert.equal(resolveAudioButtonState(false, true, false), 'off');
+  assert.deepEqual(resolveAudioToggleAction(false, true, false), {
+    nextAudioEnabled: true,
+    shouldUnlock: false,
+  });
+});
+
+test('FT8 automatically stops after each single transmission even if started via PTT Hold or Latch', () => {
+  assert.equal(shouldAutoStopModeAfterSingleTx('FT8'), true);
+  assert.equal(shouldAutoStopModeAfterSingleTx('CW'), false);
+  assert.equal(shouldAutoStopModeAfterSingleTx('RTTY'), false);
+  assert.equal(shouldAutoStopModeAfterSingleTx('USB'), false);
+
+  const fromAuto = completeSingleFrameDigitalTx(beginAutomatedTx(INITIAL_PTT_MIC_STATE));
+  assert.equal(fromAuto.isTransmitting, false);
+  assert.equal(fromAuto.pttHeld, false);
+  assert.equal(fromAuto.pttLatched, false);
+  assert.equal(fromAuto.micCapturing, false);
+
+  const fromHold = completeSingleFrameDigitalTx(beginPttHold(INITIAL_PTT_MIC_STATE));
+  assert.equal(fromHold.isTransmitting, false);
+  assert.equal(fromHold.pttHeld, false);
+  assert.equal(fromHold.pttLatched, false);
+
+  const fromLatch = completeSingleFrameDigitalTx(beginPttLatch(INITIAL_PTT_MIC_STATE));
+  assert.equal(fromLatch.isTransmitting, false);
+  assert.equal(fromLatch.pttHeld, false);
+  assert.equal(fromLatch.pttLatched, false);
+});
+
+

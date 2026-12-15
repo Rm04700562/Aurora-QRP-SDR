@@ -213,6 +213,25 @@ export function endAutomatedTx(state: PttMicState): PttMicState {
   };
 }
 
+/**
+ * FT8 operates in discrete 12.64 s single-frame transmissions and must
+ * automatically return to RX after each transmission completes.
+ */
+export function shouldAutoStopModeAfterSingleTx(mode: RadioMode): boolean {
+  return mode === 'FT8';
+}
+
+export function completeSingleFrameDigitalTx(state: PttMicState): PttMicState {
+  return {
+    ...state,
+    isTransmitting: false,
+    pttHeld: false,
+    pttLatched: false,
+    micCapturing: false,
+    sessionId: state.sessionId + 1,
+  };
+}
+
 export function getMicBadgeVisual(
   isPoweredOn: boolean,
   isTransmitting: boolean,
@@ -240,3 +259,35 @@ export function getMicBadgeVisual(
     isTx: true,
   };
 }
+
+export type AudioButtonMode = 'off' | 'muted' | 'needs-gesture' | 'on';
+
+export function resolveAudioButtonState(
+  isPoweredOn: boolean,
+  audioEnabled: boolean,
+  audioRunning: boolean
+): AudioButtonMode {
+  if (!isPoweredOn) return 'off';
+  if (!audioEnabled) return 'muted';
+  if (!audioRunning) return 'needs-gesture';
+  return 'on';
+}
+
+export function resolveAudioToggleAction(
+  isPoweredOn: boolean,
+  audioEnabled: boolean,
+  audioRunning: boolean
+): { nextAudioEnabled: boolean; shouldUnlock: boolean } {
+  if (!isPoweredOn) {
+    return { nextAudioEnabled: audioEnabled, shouldUnlock: false };
+  }
+  // If browser autoplay paused startup audio, clicking the Audio button unlocks it instead of muting it.
+  if (audioEnabled && !audioRunning) {
+    return { nextAudioEnabled: true, shouldUnlock: true };
+  }
+  if (!audioEnabled) {
+    return { nextAudioEnabled: true, shouldUnlock: true };
+  }
+  return { nextAudioEnabled: false, shouldUnlock: false };
+}
+

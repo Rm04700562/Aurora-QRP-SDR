@@ -27,6 +27,7 @@ import {
   sanitizeFt8DraftInput,
   sanitizeFt8Message,
 } from '../radio/digitalModes';
+import { getDisplayModeLabel } from '../radio/modeControls';
 import {
   hasSendableMorse,
   morseDurationMs,
@@ -46,6 +47,7 @@ import {
   RttyConfig,
   SignalEvaluation,
   SstvFramePayload,
+  SstvModeId,
   WorkspaceModuleTab,
 } from '../types/radio';
 import { WaterfallSignalBurst } from '../radio/waterfall';
@@ -136,11 +138,13 @@ interface CenterModeSwitcherProps {
     stats: { visDetected: boolean; syncLocks: number; sourceLabel: string }
   ) => void;
   onSelectRxGalleryItem: (frame: SstvFramePayload) => void;
+  onChangeSstvMode?: (mode: SstvModeId) => void;
 
   // FT8 module props
   ft8Log: Ft8DecodedLine[];
   isSendingFt8: boolean;
   onSendFt8: (message: string, audioFreqHz: number) => void;
+  onChangeFt8AudioFreq?: (hz: number) => void;
 
   // Live Cluster props
   clusterSpots: DxClusterSpot[];
@@ -155,6 +159,7 @@ interface CenterModeSwitcherProps {
 
   // Global Propagation Map props
   propagation: PropagationConditions;
+  txPowerW?: number;
   onOpenPropagation: () => void;
   onRefreshHourly?: () => void;
   isRefreshingHourly?: boolean;
@@ -237,13 +242,16 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   onSendSstv,
   onLoopbackDecodeSstv,
   onSelectRxGalleryItem,
+  onChangeSstvMode,
   ft8Log,
   isSendingFt8,
   onSendFt8,
+  onChangeFt8AudioFreq,
   clusterSpots,
   onJoinAndTuneStation,
   onPostClusterSpot,
   propagation,
+  txPowerW = 100,
   onOpenPropagation,
   onRefreshHourly,
   isRefreshingHourly,
@@ -253,6 +261,10 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   const [ft8AudioFreq, setFt8AudioFreq] = useState(1250);
   const [ft8Message, setFt8Message] = useState(formatFt8Cq(callsign, qth.grid));
   const [ft8Slot, setFt8Slot] = useState(() => getFt8SlotInfo());
+
+  useEffect(() => {
+    onChangeFt8AudioFreq?.(ft8AudioFreq);
+  }, [ft8AudioFreq, onChangeFt8AudioFreq]);
 
   // Cluster spot compose state
   const [spotDxCall, setSpotDxCall] = useState('');
@@ -351,7 +363,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
         </div>
 
         <span className="text-[10px] font-mono-tabular text-slate-400 whitespace-nowrap">
-          {(frequencyHz / 1_000_000).toFixed(3)} MHz · {mode}
+          {(frequencyHz / 1_000_000).toFixed(3)} MHz · {getDisplayModeLabel(mode, activeTab)}
         </span>
       </div>
 
@@ -371,7 +383,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           noiseBlankerPct={noiseBlankerPct}
           notchPct={notchPct}
           ritHz={ritHz}
-          rttyShiftHz={rttyConfig.shiftHz}
+          rttyShiftHz={activeTab === 'jtty' ? jttyConfig.shiftHz : rttyConfig.shiftHz}
           isTransmitting={isTransmitting}
           micRms={micRms}
           mode={mode}
@@ -630,6 +642,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           onSelectRxGalleryItem={onSelectRxGalleryItem}
           onStopDigitalTx={onStopDigitalTx}
           onTuneToFrequency={onTuneToFrequency}
+          onChangeSstvMode={onChangeSstvMode}
         />
       )}
 
@@ -1057,6 +1070,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           band={band}
           propagation={propagation}
           qth={qth}
+          txPowerW={txPowerW}
           variant="expanded"
           onOpenPropagation={onOpenPropagation}
           onRefreshHourly={onRefreshHourly}

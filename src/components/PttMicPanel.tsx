@@ -1,11 +1,13 @@
 import React from 'react';
 import { Mic, MicOff } from 'lucide-react';
+import { getDisplayModeLabel } from '../radio/modeControls';
 import { getMicBadgeVisual } from '../radio/pttController';
-import { RadioMode } from '../types/radio';
+import { RadioMode, WorkspaceModuleTab } from '../types/radio';
 import { shouldReleasePttOnPointerLeave } from '../utils/browserCompat';
 
 interface PttMicPanelProps {
   mode: RadioMode;
+  activeModuleTab?: WorkspaceModuleTab;
   isPoweredOn: boolean;
   micEnabled: boolean;
   micLevelDb: number;
@@ -21,6 +23,7 @@ const DIGITAL_TONE_MODES: RadioMode[] = ['CW', 'RTTY', 'SSTV', 'FT8', 'DIGITAL']
 
 export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   mode,
+  activeModuleTab,
   isPoweredOn,
   micEnabled,
   micLevelDb,
@@ -31,6 +34,7 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   onStopPtt,
   onTogglePttLatch,
 }) => {
+  const displayModeLabel = getDisplayModeLabel(mode, activeModuleTab);
   // Map -55..0 dB to 0..12 segments
   const normLevel = Math.max(0, Math.min(1, (micLevelDb + 55) / 55));
   const activeSegments = Math.round(normLevel * 12);
@@ -89,7 +93,7 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
           ) : (
             <MicOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
           )}
-          <span>{isDigitalToneMode ? `Mic · ${mode}` : 'Mic'}</span>
+          <span>{isDigitalToneMode ? `Mic · ${displayModeLabel}` : 'Mic'}</span>
         </div>
 
         <span
@@ -101,7 +105,7 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
               : badge.isMicLive
               ? 'Microphone live and transmitting (release PTT to stop immediately)'
               : badge.isTx
-              ? `Transmitting ${mode} signal (microphone inactive)`
+              ? `Transmitting ${displayModeLabel} signal (microphone inactive)`
               : 'Microphone inactive in RX — press and hold PTT or toggle Latch to transmit'
           }
           className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono-tabular border whitespace-nowrap shrink-0 ${
@@ -124,26 +128,32 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
       {/* Middle: Segmented LED VU Bar + dB readout */}
       <div className="flex items-center gap-2 flex-1 min-w-[140px]">
         <div
-          className="flex items-center gap-0.5 flex-1"
+          className={`flex items-center gap-0.5 flex-1 rounded px-1 py-1 border transition-colors ${
+            isPoweredOn
+              ? 'bg-[#bae6fd]/18 border-sky-300/45 shadow-[inset_0_0_10px_rgba(125,211,252,0.28),0_0_8px_rgba(56,189,248,0.16)]'
+              : 'bg-[#0b121c] border-[#1f2e42]'
+          }`}
           data-testid="mic-vu-bar"
           data-active-segments={activeSegments}
           aria-label={`Mic level ${micLevelDb.toFixed(1)} dB`}
         >
           {Array.from({ length: 12 }).map((_, idx) => {
-            const lit = idx < activeSegments;
+            const lit = isPoweredOn && idx < activeSegments;
             const colorClass = !lit
-              ? 'bg-[#142030]'
+              ? isPoweredOn
+                ? 'bg-sky-200/20'
+                : 'bg-[#142030]'
               : idx >= 10
-              ? 'bg-rose-400'
+              ? 'bg-rose-400 shadow-[0_0_5px_rgba(251,113,133,0.65)]'
               : idx >= 7
-              ? 'bg-amber-400'
-              : 'bg-sky-400';
+              ? 'bg-amber-400 shadow-[0_0_5px_rgba(251,191,36,0.6)]'
+              : 'bg-sky-300 shadow-[0_0_6px_rgba(125,211,252,0.75)]';
             return <span key={idx} className={`h-2 flex-1 rounded-xs ${colorClass}`} />;
           })}
         </div>
         <span
           data-testid="mic-level-readout"
-          className="text-[10px] text-slate-300 font-mono-tabular whitespace-nowrap shrink-0 w-[52px] text-right"
+          className="text-[10px] text-sky-200 font-mono-tabular whitespace-nowrap shrink-0 w-[52px] text-right"
         >
           {micLevelDb.toFixed(1)} dB
         </span>

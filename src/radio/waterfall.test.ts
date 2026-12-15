@@ -9,6 +9,11 @@ import {
   computeWaterfallNormalizedIntensity,
   detectTransmissionEnded,
   frequencyHzToPixelX,
+  getAlternateSpanKhzForBandAndMode,
+  getDefaultSpanKhzForBand,
+  getDefaultSpanKhzForBandAndMode,
+  getDefaultSpanKhzForMode,
+  getMaxSpanKhzForBand,
   pixelXToFrequencyHz,
   pushWaterfallSliceRow,
   shiftWaterfallBufferHorizontal,
@@ -16,8 +21,10 @@ import {
   synthesizeSpectrumSlice,
   WATERFALL_PLOT_LEFT,
   WATERFALL_PLOT_RIGHT,
+  WATERFALL_SPAN_OPTIONS_KHZ,
 } from './waterfall';
-import type { RemoteStation, SignalEvaluation } from '../types/radio';
+import { BANDS } from './physics';
+import type { BandId, RadioMode, RemoteStation, SignalEvaluation } from '../types/radio';
 
 function makeEval(stationId: string, overrides: Partial<SignalEvaluation> = {}): SignalEvaluation {
   return {
@@ -450,5 +457,77 @@ test('after transmission ends, TX trace scrolls down row by row until exiting bo
   pushWaterfallSliceRow(buf, W, H, rxSlice, -120, lut);
   const bottomOff = ((H - 1) * W + centerX) * 4;
   assert.ok(buf[bottomOff] < 40, 'Expected TX trace to exit cleanly after reaching bottom of waterfall');
+});
+
+test('getDefaultSpanKhzForMode returns mode-appropriate waterfall span within available options', () => {
+  const expected: Record<RadioMode, number> = {
+    FT8: 5,
+    CW: 10,
+    RTTY: 10,
+    DIGITAL: 10,
+    SSTV: 10,
+    LSB: 25,
+    USB: 25,
+    AM: 50,
+    FM: 100,
+  };
+
+  for (const [mode, spanKhz] of Object.entries(expected) as Array<[RadioMode, number]>) {
+    const actual = getDefaultSpanKhzForMode(mode);
+    assert.equal(actual, spanKhz, `Expected ${mode} waterfall span to be ${spanKhz} kHz`);
+    assert.ok(
+      (WATERFALL_SPAN_OPTIONS_KHZ as readonly number[]).includes(actual),
+      `Expected ${actual} kHz to be selectable in WATERFALL_SPAN_OPTIONS_KHZ`
+    );
+  }
+});
+
+test('getDefaultSpanKhzForBandAndMode selects band-appropriate spans that respect every band allocation width', () => {
+  const expectedSsbByBand: Record<BandId, number> = {
+    '10m': 100,
+    '12m': 25,
+    '15m': 50,
+    '17m': 25,
+    '20m': 25,
+    '30m': 10,
+    '40m': 25,
+    '60m': 10,
+    '80m': 50,
+    '160m': 25,
+  };
+  const allModes: RadioMode[] = ['LSB', 'USB', 'CW', 'AM', 'FM', 'RTTY', 'SSTV', 'FT8', 'DIGITAL'];
+
+  for (const band of BANDS) {
+    const bandWidthKhz = (band.maxHz - band.minHz) / 1000;
+    assert.equal(getDefaultSpanKhzForBand(band.id), expectedSsbByBand[band.id]);
+    assert.ok(
+      getMaxSpanKhzForBand(band.id) <= bandWidthKhz * 0.5,
+      `Expected max default span on ${band.id} (${getMaxSpanKhzForBand(band.id)} kHz) <= 50% of band width (${bandWidthKhz} kHz)`
+    );
+
+    for (const mode of allModes) {
+      const span = getDefaultSpanKhzForBandAndMode(band.id, mode);
+      assert.ok(
+        (WATERFALL_SPAN_OPTIONS_KHZ as readonly number[]).includes(span),
+        `Expected ${span} kHz for ${band.id}/${mode} to be a valid span option`
+      );
+      assert.ok(
+        span <= getMaxSpanKhzForBand(band.id),
+        `Expected ${band.id}/${mode} span (${span} kHz) <= band max (${getMaxSpanKhzForBand(band.id)} kHz)`
+      );
+      const alt = getAlternateSpanKhzForBandAndMode(band.id, mode);
+      assert.ok((WATERFALL_SPAN_OPTIONS_KHZ as readonly number[]).includes(alt));
+      assert.notEqual(alt, span);
+    }
+  }
+
+  // Spot-check key band+mode contrasts
+  assert.equal(getDefaultSpanKhzForBandAndMode('10m', 'FM'), 200);
+  assert.equal(getDefaultSpanKhzForBandAndMode('10m', 'USB'), 100);
+  assert.equal(getDefaultSpanKhzForBandAndMode('30m', 'FM'), 25);
+  assert.equal(getDefaultSpanKhzForBandAndMode('60m', 'USB'), 10);
+  assert.equal(getDefaultSpanKhzForBandAndMode('10m', 'FT8'), 5);
+  assert.equal(getDefaultSpanKhzForBandAndMode('80m', 'LSB'), 50);
+  assert.equal(getDefaultSpanKhzForBandAndMode('20m', 'USB'), 25);
 });
 

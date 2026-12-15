@@ -21,6 +21,7 @@ import {
   RadioMode,
   RttyConfig,
 } from '../types/radio';
+import { RotaryKnob } from './RotaryKnob';
 
 interface RttyModuleProps {
   isPoweredOn: boolean;
@@ -399,22 +400,31 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
           >
             -10Hz
           </button>
-          <input
-            type="range"
-            data-testid="rtty-fine-slider"
-            aria-label="RTTY Center Frequency Fine-Tune Offset"
+          <RotaryKnob
+            testId="rtty-fine-slider"
+            label=""
+            ariaLabel="RTTY Center Frequency Fine-Tune Offset"
             disabled={!isPoweredOn}
             min={RTTY_FINE_MIN_HZ}
             max={RTTY_FINE_MAX_HZ}
             step={RTTY_FINE_STEP_HZ}
+            defaultValue={0}
             value={toneSpec.fineOffsetHz}
-            onChange={(e) =>
+            displayValue={
+              toneSpec.fineOffsetHz > 0
+                ? `+${toneSpec.fineOffsetHz} Hz`
+                : `${toneSpec.fineOffsetHz} Hz`
+            }
+            bipolar
+            size="xs"
+            showMinMax={false}
+            hideReadout
+            onChange={(next) =>
               onChangeRttyConfig({
                 ...rttyConfig,
-                fineOffsetHz: clampAndStepRttyFineOffset(Number(e.target.value)),
+                fineOffsetHz: clampAndStepRttyFineOffset(next),
               })
             }
-            className="w-28 sm:w-36 h-1.5 accent-sky-400 cursor-pointer disabled:opacity-40"
           />
           <button
             type="button"

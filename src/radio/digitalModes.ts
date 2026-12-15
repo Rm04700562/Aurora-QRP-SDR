@@ -1004,6 +1004,12 @@ export function resolveFt8ReportTarget(params: {
 
 const COSTAS_ARRAY = [3, 1, 4, 0, 6, 5, 2];
 
+// True WSJT-X FT8 standard parameters: 79 symbols at 6.25 baud (160 ms/symbol) = 12.64 s, 6.25 Hz tone spacing
+export const FT8_TONE_SPACING_HZ = 6.25;
+export const FT8_SYMBOL_MS = 160;
+export const FT8_SYMBOL_COUNT = 79;
+export const FT8_TX_DURATION_MS = FT8_SYMBOL_COUNT * FT8_SYMBOL_MS; // 12,640 ms
+
 /**
  * Generates a realistic 79-symbol FT8 8-FSK tone index stream (values 0..7) with Costas sync arrays
  * at symbols 0..6, 36..42, 72..78.
@@ -1037,6 +1043,90 @@ export function encodeFt8Tones(message: string): number[] {
   }
 
   return tones;
+}
+
+/**
+ * Error function approximation (Abramowitz & Stegun 7.1.26) for authentic WSJT-X GFSK pulse shaping.
+ */
+function approxErf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t) *
+      Math.exp(-ax * ax);
+  return sign * y;
+}
+
+/**
+ * Synthesizes authentic WSJT-X 8-GFSK FT8 baseband audio PCM:
+ * - 6.25 baud (160 ms per symbol, 79 symbols = 12.64 s)
+ * - 6.25 Hz tone spacing (50 Hz total occupied bandwidth)
+ * - Phase-continuous Gaussian frequency pulse shaping (BT = 2.0) + raised-cosine onset/release
+ * Always play back at playbackRate = 1.0 for exact audio frequencies.
+ */
+export function synthesizeFt8AudioPcm(
+  tones: number[],
+  baseFreqHz = 1250,
+  sampleRate = 24000,
+  symbolDurationMs = FT8_SYMBOL_MS
+): Float32Array {
+  if (tones.length === 0) return new Float32Array(0);
+  const clampedBaseHz = Math.max(200, Math.min(3000, Number.isFinite(baseFreqHz) ? baseFreqHz : 1250));
+  const samplesPerSymbol = Math.max(16, Math.round((symbolDurationMs / 1000) * sampleRate));
+  const totalSamples = tones.length * samplesPerSymbol;
+  const out = new Float32Array(totalSamples);
+
+  // Precompute 3-symbol Gaussian frequency shaping pulse (BT = 2.0, WSJT-X FT8 standard)
+  const bt = 2.0;
+  const c = Math.PI * Math.sqrt(2 / Math.log(2)) * bt;
+  const pulseLen = samplesPerSymbol * 3;
+  const pulse = new Float32Array(pulseLen);
+  for (let i = 0; i < pulseLen; i++) {
+    const t = (i + 0.5) / samplesPerSymbol - 1.5; // -1.5 .. +1.5 symbols
+    pulse[i] = 0.5 * (approxErf(c * (t + 0.5)) - approxErf(c * (t - 0.5)));
+  }
+
+  // Convolve tone offsets with GFSK pulse (edge-padded with first/last symbol tones so ends hold exact pitch)
+  const instFreqHz = new Float32Array(totalSamples);
+  const firstTone = Math.max(0, Math.min(7, Math.round(tones[0])));
+  const lastTone = Math.max(0, Math.min(7, Math.round(tones[tones.length - 1])));
+
+  for (let sym = -1; sym <= tones.length; sym++) {
+    const toneIdx =
+      sym < 0 ? firstTone : sym >= tones.length ? lastTone : Math.max(0, Math.min(7, Math.round(tones[sym])));
+    const freqDelta = toneIdx * FT8_TONE_SPACING_HZ;
+    if (freqDelta === 0) continue;
+    const baseSample = (sym - 1) * samplesPerSymbol;
+    const iStart = Math.max(0, -baseSample);
+    const iEnd = Math.min(pulseLen, totalSamples - baseSample);
+    for (let i = iStart; i < iEnd; i++) {
+      instFreqHz[baseSample + i] += freqDelta * pulse[i];
+    }
+  }
+
+  const rampSamples = Math.min(Math.round(sampleRate * 0.015), Math.floor(samplesPerSymbol * 0.25));
+  const twoPiOverFs = (2 * Math.PI) / sampleRate;
+  let phase = 0;
+
+  for (let n = 0; n < totalSamples; n++) {
+    const freqHz = clampedBaseHz + instFreqHz[n];
+    phase += twoPiOverFs * freqHz;
+    if (phase > Math.PI * 2) phase -= Math.PI * 2;
+
+    let env = 1;
+    if (n < rampSamples) {
+      env = 0.5 * (1 - Math.cos((Math.PI * n) / Math.max(1, rampSamples)));
+    } else if (n >= totalSamples - rampSamples) {
+      const rem = totalSamples - 1 - n;
+      env = 0.5 * (1 - Math.cos((Math.PI * rem) / Math.max(1, rampSamples)));
+    }
+    out[n] = Math.sin(phase) * 0.72 * env;
+  }
+
+  return out;
 }
 
 export function getFt8SlotInfo(nowMs = Date.now()): {
@@ -1316,6 +1406,205 @@ export function synthesizeSstvAudioPcm(
 }
 
 /**
+ * Synthesizes exact-pitch (playbackRate = 1.0) authentic SSTV transmit audio for Robot 36,
+ * Martin M1, Scottie S1, and PD 50:
+ * - True 910 ms VIS header: 300 ms 1900 Hz leader, 10 ms 1200 Hz break, 300 ms 1900 Hz leader,
+ *   30 ms 1200 Hz start, 7x30 ms LSB-first VIS code (1100 Hz = 1, 1300 Hz = 0), 30 ms even parity,
+ *   30 ms 1200 Hz stop bit.
+ * - Authentic mode-specific scanline structures (Robot 36 Y/Cr/Cb + 1500/2300 Hz separators + 1900 Hz porch,
+ *   Martin M1 G-B-R + 4.862 ms 1200 Hz sync + 1500 Hz sep, Scottie S1 mid-line 9 ms 1200 Hz sync,
+ *   PD 50 20 ms 1200 Hz sync + Y0/R-Y/B-Y/Y1) strictly within 1100..2300 Hz with ZERO pitch shifting.
+ */
+export function synthesizeSstvTxAudioPcm(
+  rgb: Uint8Array,
+  width = SSTV_WIDTH,
+  height = SSTV_HEIGHT,
+  sstvMode: SstvModeId = 'Robot 36',
+  targetDurationMs = 3600,
+  sampleRate = 24000
+): Float32Array {
+  const spec = SSTV_MODE_SPECS[sstvMode] ?? SSTV_MODE_SPECS['Robot 36'];
+  const msToSamples = (ms: number) => Math.max(1, Math.round((ms / 1000) * sampleRate));
+
+  // Standard 910 ms SSTV VIS calibration header
+  const leader300 = msToSamples(300);
+  const break10 = msToSamples(10);
+  const visBit30 = msToSamples(30);
+  const visTotalSamples = leader300 + break10 + leader300 + visBit30 * 10; // exact 910 ms
+
+  const safeTargetMs = Math.max(1400, targetDurationMs);
+  const targetTotalSamples = Math.max(visTotalSamples + msToSamples(500), msToSamples(safeTargetMs));
+  const remainingSamples = targetTotalSamples - visTotalSamples;
+
+  const out = new Float32Array(targetTotalSamples);
+  let phase = 0;
+  let cursor = 0;
+  const twoPiOverFs = (2 * Math.PI) / sampleRate;
+
+  const emitTone = (freqHz: number, count: number) => {
+    const inc = twoPiOverFs * freqHz;
+    for (let i = 0; i < count && cursor < out.length; i++) {
+      phase += inc;
+      if (phase > Math.PI * 2) phase -= Math.PI * 2;
+      out[cursor++] = Math.sin(phase) * 0.68;
+    }
+  };
+
+  const emitScanRow = (sampleCount: number, sampleValAtCol: (x: number) => number) => {
+    if (sampleCount <= 0 || width <= 0) return;
+    for (let i = 0; i < sampleCount && cursor < out.length; i++) {
+      const x = Math.min(width - 1, Math.floor((i * width) / sampleCount));
+      const freqHz = luminanceToSstvFreqHz(sampleValAtCol(x));
+      phase += twoPiOverFs * freqHz;
+      if (phase > Math.PI * 2) phase -= Math.PI * 2;
+      out[cursor++] = Math.sin(phase) * 0.68;
+    }
+  };
+
+  const rgbToY = (r: number, g: number, b: number) =>
+    Math.max(0, Math.min(255, Math.round(16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256)));
+  const rgbToCr = (r: number, g: number, b: number) =>
+    Math.max(0, Math.min(255, Math.round(128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256)));
+  const rgbToCb = (r: number, g: number, b: number) =>
+    Math.max(0, Math.min(255, Math.round(128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256)));
+
+  const getRgb = (y: number, x: number): [number, number, number] => {
+    const cy = Math.max(0, Math.min(height - 1, y));
+    const cx = Math.max(0, Math.min(width - 1, x));
+    const idx = (cy * width + cx) * 3;
+    return [rgb[idx] ?? 0, rgb[idx + 1] ?? 0, rgb[idx + 2] ?? 0];
+  };
+
+  // 1. Exact 910 ms VIS Calibration Header (1900 / 1200 / 1100 / 1300 Hz)
+  emitTone(1900, leader300);
+  emitTone(1200, break10);
+  emitTone(1900, leader300);
+  emitTone(1200, visBit30); // VIS start bit
+  let parity = 0;
+  for (let b = 0; b < 7; b++) {
+    const bit = (spec.visCode >> b) & 1;
+    parity ^= bit;
+    emitTone(bit === 1 ? 1100 : 1300, visBit30);
+  }
+  emitTone(parity === 1 ? 1100 : 1300, visBit30); // Even parity
+  emitTone(1200, visBit30); // VIS stop bit
+
+  // 2. Mode-specific authentic scanlines (exact 1200 / 1500 / 1900 / 1500..2300 Hz)
+  if (sstvMode === 'Robot 36') {
+    // True Robot 36 line is 150 ms: 9ms sync (1200), 3ms porch (1500), 88ms Y, 4.5ms sep (1500 even / 2300 odd), 1.5ms porch (1900), 44ms Cr/Cb
+    const lineCount = Math.max(12, Math.min(height, Math.round((remainingSamples / sampleRate) / 0.15)));
+    const lineSamples = Math.floor(remainingSamples / lineCount);
+    const syncS = Math.max(msToSamples(4.5), Math.round(lineSamples * (9 / 150)));
+    const porchS = Math.max(msToSamples(1.5), Math.round(lineSamples * (3 / 150)));
+    const sepS = Math.max(msToSamples(2.0), Math.round(lineSamples * (4.5 / 150)));
+    const chromaPorchS = Math.max(msToSamples(0.8), Math.round(lineSamples * (1.5 / 150)));
+    const payloadS = Math.max(16, lineSamples - syncS - porchS - sepS - chromaPorchS);
+    const yS = Math.round(payloadS * (88 / 132));
+    const cS = Math.max(8, payloadS - yS);
+
+    for (let li = 0; li < lineCount && cursor < out.length; li++) {
+      const imgY = Math.min(height - 1, Math.floor((li * height) / lineCount));
+      const isEven = li % 2 === 0;
+      emitTone(1200, syncS);
+      emitTone(1500, porchS);
+      emitScanRow(yS, (x) => {
+        const [r, g, b] = getRgb(imgY, x);
+        return rgbToY(r, g, b);
+      });
+      emitTone(isEven ? 1500 : 2300, sepS);
+      emitTone(1900, chromaPorchS);
+      emitScanRow(cS, (x) => {
+        const [r, g, b] = getRgb(imgY, x);
+        return isEven ? rgbToCr(r, g, b) : rgbToCb(r, g, b);
+      });
+    }
+  } else if (sstvMode === 'Martin M1') {
+    // True Martin M1 line is 446.446 ms: 4.862ms sync (1200), 0.572ms porch (1500), G/B/R (146.432ms each) + 0.572ms 1500Hz separators
+    const lineCount = Math.max(8, Math.min(height, Math.round((remainingSamples / sampleRate) / 0.22)));
+    const lineSamples = Math.floor(remainingSamples / lineCount);
+    const syncS = Math.max(msToSamples(4.862), Math.round(lineSamples * 0.025));
+    const sepS = Math.max(msToSamples(0.6), Math.round(lineSamples * 0.006));
+    const chanS = Math.max(12, Math.floor((lineSamples - syncS - sepS * 4) / 3));
+
+    for (let li = 0; li < lineCount && cursor < out.length; li++) {
+      const imgY = Math.min(height - 1, Math.floor((li * height) / lineCount));
+      emitTone(1200, syncS);
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[1]); // Green
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[2]); // Blue
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[0]); // Red
+      emitTone(1500, sepS);
+    }
+  } else if (sstvMode === 'Scottie S1') {
+    // True Scottie S1: initial 9ms 1200Hz sync, then per line: 1.5ms sep (1500), G, 1.5ms sep, B, 9ms mid-line sync (1200), 1.5ms porch (1500), R
+    const startSyncS = msToSamples(9.0);
+    emitTone(1200, startSyncS);
+    const avail = Math.max(1, remainingSamples - startSyncS);
+    const lineCount = Math.max(8, Math.min(height, Math.round((avail / sampleRate) / 0.22)));
+    const lineSamples = Math.floor(avail / lineCount);
+    const syncS = Math.max(msToSamples(9.0), Math.round(lineSamples * 0.04));
+    const sepS = Math.max(msToSamples(1.5), Math.round(lineSamples * 0.008));
+    const chanS = Math.max(12, Math.floor((lineSamples - syncS - sepS * 3) / 3));
+
+    for (let li = 0; li < lineCount && cursor < out.length; li++) {
+      const imgY = Math.min(height - 1, Math.floor((li * height) / lineCount));
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[1]); // Green
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[2]); // Blue
+      emitTone(1200, syncS); // Characteristic Scottie mid-line sync pulse
+      emitTone(1500, sepS);
+      emitScanRow(chanS, (x) => getRgb(imgY, x)[0]); // Red
+    }
+  } else {
+    // PD 50: 20ms 1200Hz sync, 2.08ms 1500Hz porch, then 4 equal scans: Y0, R-Y avg, B-Y avg, Y1
+    const pairCount = Math.max(6, Math.min(Math.floor(height / 2), Math.round((remainingSamples / sampleRate) / 0.30)));
+    const pairSamples = Math.floor(remainingSamples / pairCount);
+    const syncS = Math.max(msToSamples(20.0), Math.round(pairSamples * 0.06));
+    const porchS = Math.max(msToSamples(2.08), Math.round(pairSamples * 0.008));
+    const segS = Math.max(12, Math.floor((pairSamples - syncS - porchS) / 4));
+
+    for (let pi = 0; pi < pairCount && cursor < out.length; pi++) {
+      const y0 = Math.min(height - 1, Math.floor((pi * 2 * height) / (pairCount * 2)));
+      const y1 = Math.min(height - 1, y0 + 1);
+      emitTone(1200, syncS);
+      emitTone(1500, porchS);
+      emitScanRow(segS, (x) => {
+        const [r, g, b] = getRgb(y0, x);
+        return rgbToY(r, g, b);
+      });
+      emitScanRow(segS, (x) => {
+        const [r0, g0, b0] = getRgb(y0, x);
+        const [r1, g1, b1] = getRgb(y1, x);
+        return Math.round((rgbToCr(r0, g0, b0) + rgbToCr(r1, g1, b1)) / 2);
+      });
+      emitScanRow(segS, (x) => {
+        const [r0, g0, b0] = getRgb(y0, x);
+        const [r1, g1, b1] = getRgb(y1, x);
+        return Math.round((rgbToCb(r0, g0, b0) + rgbToCb(r1, g1, b1)) / 2);
+      });
+      emitScanRow(segS, (x) => {
+        const [r, g, b] = getRgb(y1, x);
+        return rgbToY(r, g, b);
+      });
+    }
+  }
+
+  // Smooth 5 ms raised-cosine onset and release to avoid clicks
+  const usedLen = cursor;
+  const ramp = Math.min(msToSamples(5), Math.floor(usedLen / 4));
+  for (let i = 0; i < ramp; i++) {
+    const w = 0.5 * (1 - Math.cos((Math.PI * i) / Math.max(1, ramp)));
+    out[i] *= w;
+    out[usedLen - 1 - i] *= w;
+  }
+
+  return usedLen < out.length ? out.subarray(0, usedLen) : out;
+}
+
+/**
  * Estimates instantaneous sinusoid frequency in Hz over [start, start + len) using the exact 3-tap cosine identity.
  */
 function estimateToneFreqHz(samples: Float32Array, start: number, len: number, sampleRate: number): number {
@@ -1448,9 +1737,121 @@ export function estimateCountryAndQth(): { countryCode: string; qth: QthLocation
   };
 }
 
+// ---------------------------------------------------------------------------
+// 4B. BPSK31 (PSK31) Varicode Encoder & Raised-Cosine Phase-Reversal Modulator
+// ---------------------------------------------------------------------------
+
+export const PSK31_CARRIER_HZ = 1000;
+export const PSK31_BAUD = 31.25; // Exact G3PLX PSK31 symbol rate (32.0 ms per bit)
+
+// Authentic G3PLX PSK31 Varicode bitstrings for ASCII 32..126 (never contain '00')
+const PSK31_VARICODE_TABLE: Record<string, string> = {
+  ' ': '1',
+  'e': '11', 't': '101', 'o': '111', 'a': '1011', 'n': '1101', 'i': '1111',
+  's': '10111', 'r': '10101', 'h': '101011', 'l': '11011', 'd': '101101',
+  'c': '1010111', 'u': '110111', 'm': '111011', 'f': '111101', 'p': '111111',
+  'g': '1011011', 'w': '1101011', 'y': '1011101', 'b': '1011111', 'v': '1101101',
+  'k': '10111111', 'x': '11011111', 'j': '111101011', 'q': '111011101', 'z': '111010101',
+  'E': '1110111', 'T': '11011011', 'A': '1111101', 'O': '11101011', 'I': '1111111',
+  'N': '1111011', 'S': '11101101', 'R': '11111011', 'H': '10101011', 'L': '11010111',
+  'D': '10110111', 'C': '10101101', 'U': '10111101', 'M': '10111011', 'F': '11011101',
+  'P': '11111101', 'G': '10101111', 'W': '101010111', 'Y': '101101101', 'B': '10110101',
+  'V': '110110101', 'K': '101111011', 'X': '101110101', 'J': '111101101', 'Q': '111011111',
+  'Z': '1010101011',
+  '0': '101101111', '1': '101111011', '2': '111011011', '3': '101111111', '4': '101110111',
+  '5': '101011011', '6': '101101011', '7': '110101101', '8': '110101011', '9': '110110111',
+  '.': '101011111', ',': '111010111', '/': '110101111', '-': '110101', '+': '11101111',
+  '?': '1010101111', '!': '111111111', '=': '1010101', '\r': '11111', '\n': '11101',
+};
+
+/**
+ * Encodes text into a PSK31 Varicode bit array with idle '0' preamble/postamble
+ * (producing the signature 31.25 Hz dual-sideband PSK31 idle tone) and '00' char delimiters.
+ */
+export function encodePsk31VaricodeBits(text: string, preambleBits = 24, postambleBits = 16): number[] {
+  const bits: number[] = [];
+  for (let i = 0; i < preambleBits; i++) bits.push(0);
+
+  const clean = text.replace(/[^\x20-\x7E\r\n]/g, ' ');
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    const code = PSK31_VARICODE_TABLE[ch] ?? PSK31_VARICODE_TABLE[ch.toLowerCase()] ?? '1';
+    for (let j = 0; j < code.length; j++) {
+      bits.push(code[j] === '1' ? 1 : 0);
+    }
+    bits.push(0, 0); // Mandatory Varicode character delimiter
+  }
+
+  for (let i = 0; i < postambleBits; i++) bits.push(0);
+  return bits;
+}
+
+export function psk31DurationMs(text: string, preambleBits = 24, postambleBits = 16): number {
+  const bits = encodePsk31VaricodeBits(text, preambleBits, postambleBits);
+  return Math.round((bits.length / PSK31_BAUD) * 1000);
+}
+
+/**
+ * Synthesizes authentic BPSK31 baseband audio PCM at 1000 Hz carrier and 31.25 baud:
+ * - Bit '1': steady carrier phase (no reversal)
+ * - Bit '0': 180-degree phase reversal shaped by a raised-cosine envelope cos(pi * u),
+ *   creating smooth zero-crossing amplitude modulation with ~31.25 Hz spectral width.
+ * Always play back at playbackRate = 1.0.
+ */
+export function synthesizePsk31AudioPcm(
+  text: string,
+  carrierHz = PSK31_CARRIER_HZ,
+  sampleRate = 24000,
+  preambleBits = 24,
+  postambleBits = 16
+): Float32Array {
+  const bits = encodePsk31VaricodeBits(text, preambleBits, postambleBits);
+  const clampedCarrierHz = Math.max(300, Math.min(2800, Number.isFinite(carrierHz) ? carrierHz : PSK31_CARRIER_HZ));
+  const samplesPerBit = Math.round(sampleRate / PSK31_BAUD); // 768 samples at 24 kHz (exact 32.0 ms)
+  const totalSamples = bits.length * samplesPerBit;
+  const out = new Float32Array(totalSamples);
+
+  const twoPiOverFs = (2 * Math.PI) / sampleRate;
+  let phase = 0;
+  let polarity = 1;
+  let cursor = 0;
+
+  for (let b = 0; b < bits.length; b++) {
+    const bit = bits[b];
+    if (bit === 1) {
+      // Steady carrier, no phase reversal
+      for (let i = 0; i < samplesPerBit && cursor < totalSamples; i++) {
+        out[cursor++] = polarity * Math.sin(phase) * 0.72;
+        phase += twoPiOverFs * clampedCarrierHz;
+        if (phase > Math.PI * 2) phase -= Math.PI * 2;
+      }
+    } else {
+      // Raised-cosine 180-degree phase reversal: envelope goes +1 -> 0 -> -1 smoothly
+      const startPol = polarity;
+      for (let i = 0; i < samplesPerBit && cursor < totalSamples; i++) {
+        const env = Math.cos((Math.PI * (i + 0.5)) / samplesPerBit);
+        out[cursor++] = startPol * env * Math.sin(phase) * 0.72;
+        phase += twoPiOverFs * clampedCarrierHz;
+        if (phase > Math.PI * 2) phase -= Math.PI * 2;
+      }
+      polarity = -polarity;
+    }
+  }
+
+  // Smooth 16 ms raised-cosine onset and release
+  const ramp = Math.min(Math.round(sampleRate * 0.016), Math.floor(totalSamples / 4));
+  for (let i = 0; i < ramp; i++) {
+    const w = 0.5 * (1 - Math.cos((Math.PI * i) / Math.max(1, ramp)));
+    out[i] *= w;
+    out[totalSamples - 1 - i] *= w;
+  }
+
+  return out;
+}
+
 export interface TxToneProfile {
   hasTone: boolean;
-  modeLabel: 'CW' | 'RTTY' | 'SSTV' | 'FT8' | 'NONE';
+  modeLabel: 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8' | 'DIGITAL' | 'NONE';
   baseFreqHz: number;
   secondaryFreqHz?: number;
 }
@@ -1458,7 +1859,8 @@ export interface TxToneProfile {
 export function getTxToneProfile(
   mode: string,
   rttyConfig: Partial<RttyCodecConfig> = {},
-  ft8BaseFreqHz = 1250
+  ft8BaseFreqHz = 1250,
+  jttyConfig: Partial<JttyCodecConfig> = {}
 ): TxToneProfile {
   if (mode === 'CW') {
     return { hasTone: true, modeLabel: 'CW', baseFreqHz: 720 };
@@ -1467,11 +1869,23 @@ export function getTxToneProfile(
     const { markHz, spaceHz } = getRttyMarkSpaceFreqs(rttyConfig);
     return { hasTone: true, modeLabel: 'RTTY', baseFreqHz: markHz, secondaryFreqHz: spaceHz };
   }
+  if (mode === 'JTTY') {
+    const { markHz, spaceHz } = getJttyMarkSpaceFreqs(jttyConfig);
+    return { hasTone: true, modeLabel: 'JTTY', baseFreqHz: markHz, secondaryFreqHz: spaceHz };
+  }
   if (mode === 'SSTV') {
     return { hasTone: true, modeLabel: 'SSTV', baseFreqHz: 1900, secondaryFreqHz: 1200 };
   }
   if (mode === 'FT8') {
     return { hasTone: true, modeLabel: 'FT8', baseFreqHz: ft8BaseFreqHz, secondaryFreqHz: ft8BaseFreqHz + 43.75 };
+  }
+  if (mode === 'DIGITAL') {
+    return {
+      hasTone: true,
+      modeLabel: 'DIGITAL',
+      baseFreqHz: PSK31_CARRIER_HZ,
+      secondaryFreqHz: PSK31_CARRIER_HZ + PSK31_BAUD,
+    };
   }
   return { hasTone: false, modeLabel: 'NONE', baseFreqHz: 0 };
 }

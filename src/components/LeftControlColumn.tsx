@@ -16,6 +16,7 @@ import {
   getEffectiveAntennaBandPerformance,
   getLeftBandButtonClass,
   PROPAGATION_PRESETS,
+  ssnFromSfi,
 } from '../radio/physics';
 import { AntennaId, BandId, PropagationConditions, QthLocation, RemoteStation, SignalEvaluation } from '../types/radio';
 
@@ -506,18 +507,22 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
         </div>
       </section>
 
-      {/* BAND SMALL BUTTONS */}
-      <section className="sdr-panel rounded-md p-1.5 flex flex-col gap-1">
+      {/* BAND SELECTOR SWITCHES (Dedicated, separate from Digital Mode switches) */}
+      <section
+        data-testid="band-selector-panel"
+        aria-label="Band Selector Switches"
+        className="sdr-panel rounded-md p-1.5 flex flex-col gap-1"
+      >
         <div className="flex items-center justify-between gap-1">
           <h2 className="text-[10px] font-display font-semibold tracking-wider uppercase text-slate-200">
-            Band
+            Band Selector
           </h2>
           <span className="text-[9px] font-mono-tabular text-sky-300">
             {BANDS.find((b) => b.id === activeBand)?.rangeLabel ?? 'HF'} MHz
           </span>
         </div>
 
-        <div className="grid grid-cols-5 gap-1" role="listbox" aria-label="Amateur Radio Bands">
+        <div className="grid grid-cols-5 gap-1" role="group" aria-label="Amateur Radio Band Switches">
           {BANDS.map((band) => {
             const active = band.id === activeBand;
             const cond = evaluateBandCondition(band.id, propagation, qth);
@@ -543,15 +548,18 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
       {/* PROPAGATION CONDITIONS */}
       <section className="sdr-panel rounded-md p-1.5 flex-1 flex flex-col justify-between gap-1">
         <div className="flex items-center justify-between gap-1">
-          <div className="flex items-center gap-1 text-[10px] font-display font-semibold tracking-wider uppercase text-slate-200">
+          <div
+            className="flex items-center gap-1 text-[10px] font-display font-semibold tracking-wider uppercase text-slate-200"
+            title={`VOACAP Hourly Feed (${propagation.sourceLabel ?? 'Hourly'}) · Updated ${propagation.lastUpdatedUtc ?? 'now'} · Next ${propagation.nextUpdateUtc ?? 'top of hour'}`}
+          >
             <SunMedium className="w-3 h-3 text-amber-400" aria-hidden="true" />
-            <span>Conditions</span>
+            <span>VOACAP</span>
           </div>
           <button
             type="button"
             onClick={onOpenPropagation}
             className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[9px] font-mono-tabular text-sky-300 cursor-pointer"
-            title="Open Full Ionospheric Propagation Studio"
+            title="Open Full VOACAP Ionospheric Propagation Studio"
           >
             <SlidersHorizontal className="w-2.5 h-2.5" aria-hidden="true" />
             <span>Studio</span>
@@ -562,6 +570,7 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
         <div
           className="grid grid-cols-3 gap-0.5 text-center font-mono-tabular text-[9px]"
           aria-label="Live Solar & Ionospheric Metrics"
+          title={`VOACAP SSN ${propagation.ssn ?? ssnFromSfi(propagation.sfi)} · SFI ${propagation.sfi} · K${propagation.kIndex} · A${propagation.aIndex} · MUF ${bandCond.mufMhz} MHz`}
         >
           <div className="rounded border border-[#1d2c3f] bg-[#080e16] py-0.5">
             <span className="text-slate-400">SFI </span>

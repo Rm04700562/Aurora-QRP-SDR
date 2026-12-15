@@ -47,6 +47,7 @@ export type AntennaId =
   | 'dx160m'
   | 'dipole'
   | 'vertical'
+  | 'idcVertical'
   | 'efhw'
   | 'magloop';
 
@@ -82,6 +83,7 @@ export interface AntennaSpec {
 
 export interface PropagationConditions {
   sfi: number; // Solar Flux Index: 65 - 250
+  ssn?: number; // VOACAP Smoothed Sunspot Number (R12): 0 - 260
   kIndex: number; // Geomagnetic K-Index: 0 - 9
   aIndex: number; // Geomagnetic A-Index: 0 - 400
   auroraActive: boolean;
@@ -91,6 +93,7 @@ export interface PropagationConditions {
   presetName: string;
   lastUpdatedUtc?: string;
   nextUpdateUtc?: string;
+  observedAtUtc?: string;
   sourceLabel?: string;
   timestampMs?: number;
 }

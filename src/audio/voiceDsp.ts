@@ -236,12 +236,12 @@ export function computeRadioVoiceFilterParams(
   if (mode === 'RTTY') {
     return {
       highpassHz: 700,
-      highpassQ: 0.9,
-      bandpassCenterHz: 2125,
-      bandpassQ: Math.max(1.0, Math.min(5.5, 2125 / Math.max(350, bwHz))),
-      lowpassHz: Math.min(3400, 2200 + bwHz * 0.5),
-      lowpassQ: 1.2,
-      presenceFreqHz: 2125,
+      highpassQ: 0.85,
+      bandpassCenterHz: 1750,
+      bandpassQ: 0.72,
+      lowpassHz: Math.min(3400, 2600 + bwHz * 0.4),
+      lowpassQ: 1.15,
+      presenceFreqHz: 1750,
       presenceGainDb: 0,
       presenceQ: 1.0,
       voiceSaturationAmount: 0,

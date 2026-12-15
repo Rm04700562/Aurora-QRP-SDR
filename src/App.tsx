@@ -15,14 +15,20 @@ import { HeaderBar } from './components/HeaderBar';
 import { LeftControlColumn } from './components/LeftControlColumn';
 import { PropagationModal } from './components/PropagationModal';
 import { PttMicPanel } from './components/PttMicPanel';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { QsoLogModal } from './components/QsoLogModal';
 import { SpeakerGrille } from './components/SpeakerGrille';
 import { StationSettingsModal } from './components/StationSettingsModal';
 import { VfoDeck } from './components/VfoDeck';
 import { WorldMapPanel } from './components/WorldMapPanel';
+import {
+  computeInstalledLandscapeLayout,
+  isInstalledStandaloneDisplay,
+  lockInstalledLandscapeOrientation,
+} from './utils/pwaInstall';
 import { estimateQthFromTimeZone } from './radio/azimuthalMap';
 import { ARRL_NEWS_BEACON } from './radio/beacons';
-import { WaterfallSignalBurst } from './radio/waterfall';
+import { getDefaultSpanKhzForBandAndMode, WaterfallSignalBurst } from './radio/waterfall';
 import {
   decodeBase64ToRgb,
   DEFAULT_JTTY_CONFIG,
@@ -30,6 +36,7 @@ import {
   detectCountryFromTimeZone,
   encodeFt8Tones,
   formatHrCallsign,
+  FT8_TX_DURATION_MS,
   getHrCountrySpec,
   jttyDurationMs,
   parseFt8Message,
@@ -44,8 +51,14 @@ import {
   SSTV_WIDTH,
 } from './radio/digitalModes';
 import {
+  DigitalModeSwitchId,
+  getDigitalModeSwitchSpec,
+  resolveDigitalSwitchForTab,
+} from './radio/modeControls';
+import {
   calculateBearingDeg,
   clampFrequencyToBand,
+  clampSMeterDbPerStep,
   computeHourlyPropagationSnapshot,
   computePowerAmpOutput,
   computeSwr,
@@ -76,13 +89,16 @@ import {
   beginAutomatedTx,
   beginPttHold,
   canCaptureAudio,
+  completeSingleFrameDigitalTx,
   createStartupPttMicState,
   endAutomatedTx,
   endPttHold,
   PttMicState,
   PttStopReason,
+  resolveAudioToggleAction,
   resolvePttMicStart,
   setPowerState,
+  shouldAutoStopModeAfterSingleTx,
   STARTUP_TRANSCEIVER_STATE,
   togglePttLatch,
 } from './radio/pttController';
@@ -121,6 +137,7 @@ interface SavedStationProfile {
   txPowerW?: number;
   powerVersion?: number;
   compressionPct?: number;
+  sMeterDbPerStep?: number;
 }
 
 function getOrCreateRadioId(): string {
@@ -150,7 +167,8 @@ function loadSavedStationProfile(): SavedStationProfile | null {
 function saveStationProfile(profile: SavedStationProfile): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(STATION_STORAGE_KEY, JSON.stringify(profile));
+    const prev = loadSavedStationProfile() ?? {};
+    window.localStorage.setItem(STATION_STORAGE_KEY, JSON.stringify({ ...prev, ...profile }));
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -239,13 +257,20 @@ export default function App() {
   const [audioEnabled, setAudioEnabled] = useState<boolean>(STARTUP_TRANSCEIVER_STATE.audioEnabled);
   const audioEnabledRef = useRef(audioEnabled);
   audioEnabledRef.current = audioEnabled;
+  const [audioRunning, setAudioRunning] = useState<boolean>(false);
+  const audioUnlockedAtRef = useRef<number>(0);
+  const prevAudioRunningRef = useRef<boolean>(false);
   const [isPoweredOn, setIsPoweredOn] = useState<boolean>(STARTUP_TRANSCEIVER_STATE.isPoweredOn);
   const isPoweredOnRef = useRef(isPoweredOn);
   isPoweredOnRef.current = isPoweredOn;
 
   // Scope Controls
-  const [spanKhz, setSpanKhz] = useState(50);
+  const [spanKhz, setSpanKhz] = useState(() => getDefaultSpanKhzForBandAndMode('20m', 'USB'));
   const [zoom, setZoom] = useState(1);
+
+  useEffect(() => {
+    setSpanKhz(getDefaultSpanKhzForBandAndMode(activeBand, mode));
+  }, [activeBand, mode]);
 
   // TX / PTT / Mic / Keyer (up to 100W RF, 15W startup default; mic strictly inactive in RX)
   const pttMicRef = useRef<PttMicState>(createStartupPttMicState());
@@ -261,6 +286,9 @@ export default function App() {
   micRmsRef.current = micRms;
   const [alcPct, setAlcPct] = useState(12);
   const [compressionPct, setCompressionPct] = useState(initialSaved?.compressionPct ?? 5);
+  const [sMeterDbPerStep, setSMeterDbPerStep] = useState<number>(() =>
+    clampSMeterDbPerStep(initialSaved?.sMeterDbPerStep)
+  );
   const [txPowerW, setTxPowerW] = useState(DEFAULT_TX_POWER_W);
   const [paEnabled, setPaEnabled] = useState(false);
   const [paGainDb, setPaGainDb] = useState<PaGainDb>(10);
@@ -288,6 +316,8 @@ export default function App() {
   const [jttyConfig, setJttyConfig] = useState<JttyConfig>(DEFAULT_JTTY_CONFIG);
   const jttyConfigRef = useRef(jttyConfig);
   jttyConfigRef.current = jttyConfig;
+  const ft8AudioFreqRef = useRef<number>(1250);
+  const sstvModeRef = useRef<SstvModeId>('Robot 36');
   const [jttyFeed, setJttyFeed] = useState<DigitalFeedLine[]>([]);
   const [isSendingJtty, setIsSendingJtty] = useState(false);
   const [sstvRxFrame, setSstvRxFrame] = useState<SstvFramePayload | null>(null);
@@ -393,6 +423,7 @@ export default function App() {
         rxRotorHeadingDeg: rotorHeadingDeg,
         rxRfGainPct: rfGainPct,
         conditions: propagation,
+        sMeterDbPerStep,
       }),
     }));
   }, [
@@ -407,6 +438,7 @@ export default function App() {
     rotorHeadingDeg,
     rfGainPct,
     propagation,
+    sMeterDbPerStep,
   ]);
 
   const evaluatedStationsRef = useRef(evaluatedStations);
@@ -427,6 +459,7 @@ export default function App() {
         rxRotorHeadingDeg: rotorHeadingDeg,
         rxRfGainPct: rfGainPct,
         conditions: propagation,
+        sMeterDbPerStep,
       }),
     }),
     [
@@ -439,6 +472,7 @@ export default function App() {
       rotorHeadingDeg,
       rfGainPct,
       propagation,
+      sMeterDbPerStep,
     ]
   );
 
@@ -467,11 +501,10 @@ export default function App() {
     return arrlNewsBeaconEval.evalResult.inPassband ? arrlNewsBeaconEval : null;
   }, [evaluatedStations, arrlNewsBeaconEval]);
 
-  const sMeterDbm = bestInPassband
-    ? bestInPassband.evalResult.rxPowerDbm
-    : bandCondition.noiseDbm + (rfGainPct - 50) * 0.15;
-  const sMeterText = dbmToSMeterText(sMeterDbm);
-  const sMeterNormalized = dbmToNormalizedMeter(sMeterDbm);
+  const localNoiseFloorDbm = bandCondition.noiseDbm + (rfGainPct - 50) * 0.15;
+  const sMeterDbm = bestInPassband ? bestInPassband.evalResult.rxPowerDbm : localNoiseFloorDbm;
+  const sMeterText = dbmToSMeterText(sMeterDbm, sMeterDbPerStep);
+  const sMeterNormalized = dbmToNormalizedMeter(sMeterDbm, sMeterDbPerStep);
 
   const currentSwr = useMemo(
     () => computeSwr(antennaId, activeBand, atuMatchFactor, currentFreqHz),
@@ -781,13 +814,20 @@ export default function App() {
 
     syncHourlyPropagation();
 
-    // Check every 20s so even if a browser tab sleeps past :00Z, it updates immediately on wake/hour boundary
-    const rolloverTimer = window.setInterval(() => {
+    // Check every 20s and on tab wake so even if a browser/PWA sleeps past :00Z, it updates immediately
+    const checkHourlyRollover = () => {
       const currentBucket = Math.floor(Date.now() / 3_600_000);
       if (currentBucket !== lastSyncedUtcHourBucket) {
         syncHourlyPropagation();
       }
-    }, 20_000);
+    };
+    const rolloverTimer = window.setInterval(checkHourlyRollover, 20_000);
+    const onVisibilityWake = () => {
+      if (document.visibilityState === 'visible') {
+        checkHourlyRollover();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityWake);
 
     // Restore permanently assigned callsign bound to this radioId if registered on server
     fetch(`/api/callsigns/assigned?radioId=${encodeURIComponent(radioId)}`)
@@ -826,6 +866,7 @@ export default function App() {
     return () => {
       window.clearInterval(rolloverTimer);
       window.clearInterval(clusterPruneTimer);
+      document.removeEventListener('visibilitychange', onVisibilityWake);
     };
   }, [radioId]);
 
@@ -956,6 +997,7 @@ export default function App() {
         } else if (msg.type === 'admin:assist') {
           if (typeof msg.newCallsign === 'string' && msg.newCallsign) {
             setCallsign(msg.newCallsign);
+            saveStationProfile({ callsign: msg.newCallsign });
           }
           if (typeof msg.newGroupId === 'string' && msg.newGroupId) {
             setGroupId(msg.newGroupId);
@@ -1329,7 +1371,7 @@ export default function App() {
               audioOffsetHz: Number(msg.audioFreqHz ?? 1250),
               mode: 'FT8',
               powerDbm: Math.max(-108, match ? match.evalResult.rxPowerDbm : -76),
-              durationMs: 4400,
+              durationMs: FT8_TX_DURATION_MS,
             });
           }
           const canDecode = match
@@ -1367,7 +1409,7 @@ export default function App() {
             direction: 'RX',
           };
           setFt8Log((prev) => [line, ...prev.slice(0, 59)]);
-          if (audioEnabledRef.current) {
+          if (audioEnabledRef.current && !isTransmittingRef.current) {
             const tones = encodeFt8Tones(msg.message);
             const rxFt8Gain = computeRxDigitalAudioGain({
               baseGain: 0.16,
@@ -1521,20 +1563,45 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (mainConsoleRef.current) {
+    if (mainConsoleRef.current && 'inert' in mainConsoleRef.current) {
       mainConsoleRef.current.inert = !isPoweredOn;
     }
   }, [isPoweredOn]);
+
+  useEffect(() => {
+    const engine = audioEngineRef.current;
+    if (!engine) return;
+    return engine.subscribeRunningState((running) => {
+      if (running && !prevAudioRunningRef.current) {
+        audioUnlockedAtRef.current = performance.now();
+      }
+      prevAudioRunningRef.current = running;
+      setAudioRunning(running);
+    });
+  }, []);
 
   useEffect(() => {
     if (!isPoweredOn || !audioEnabled) return;
     const engine = audioEngineRef.current;
     if (!engine) return;
 
+    // Attempt immediate startup audio (succeeds automatically in installed PWAs and autoplay-permitted browsers)
     void engine.resumeIfNeeded();
 
-    const unlock = () => {
-      void engine.resumeIfNeeded();
+    // For browsers that pause Web Audio until the first user gesture, unlock synchronously on any interaction
+    const unlock = (event: Event) => {
+      if (!isPoweredOnRef.current || !audioEnabledRef.current) return;
+      const target = event.target as HTMLElement | null;
+      // Power and Audio buttons perform their own synchronous unlock inside onClick without racing capture listeners
+      if (target?.closest?.('[data-testid="audio-toggle-button"], [data-testid="power-button"]')) {
+        return;
+      }
+      void engine.unlockFromUserGesture();
+    };
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible' && isPoweredOnRef.current && audioEnabledRef.current) {
+        void engine.resumeIfNeeded();
+      }
     };
     const opts: AddEventListenerOptions = { passive: true, capture: true };
     window.addEventListener('pointerdown', unlock, opts);
@@ -1543,6 +1610,9 @@ export default function App() {
     window.addEventListener('touchstart', unlock, opts);
     window.addEventListener('touchend', unlock, opts);
     window.addEventListener('keydown', unlock, opts);
+    window.addEventListener('wheel', unlock, opts);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
     return () => {
       window.removeEventListener('pointerdown', unlock, opts);
       window.removeEventListener('mousedown', unlock, opts);
@@ -1550,6 +1620,9 @@ export default function App() {
       window.removeEventListener('touchstart', unlock, opts);
       window.removeEventListener('touchend', unlock, opts);
       window.removeEventListener('keydown', unlock, opts);
+      window.removeEventListener('wheel', unlock, opts);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
     };
   }, [isPoweredOn, audioEnabled]);
 
@@ -1626,13 +1699,34 @@ export default function App() {
     }
   }, [clearCwTimers]);
 
+  const finishFt8Transmission = useCallback(() => {
+    clearDigitalTimers();
+    audioEngineRef.current?.stopMorseSequence();
+    audioEngineRef.current?.stopMicrophone();
+    audioEngineRef.current?.setTransmitting(false);
+    pttMicRef.current = completeSingleFrameDigitalTx(pttMicRef.current);
+    isTransmittingRef.current = false;
+    setIsSendingFt8(false);
+    setPttHeld(false);
+    setPttLatched(false);
+    setIsTransmitting(false);
+    setMicEnabled(false);
+    setMicRms(0);
+    setMicLevelDb(-55.0);
+    setAlcPct(12);
+  }, [clearDigitalTimers]);
+
   const handleStopDigitalTx = useCallback(() => {
     clearDigitalTimers();
     audioEngineRef.current?.stopMorseSequence();
     audioEngineRef.current?.stopMicrophone();
     audioEngineRef.current?.setTransmitting(false);
-    pttMicRef.current = endAutomatedTx(pttMicRef.current);
+    pttMicRef.current = shouldAutoStopModeAfterSingleTx(mode)
+      ? completeSingleFrameDigitalTx(pttMicRef.current)
+      : endAutomatedTx(pttMicRef.current);
     isTransmittingRef.current = pttMicRef.current.isTransmitting;
+    setPttHeld(pttMicRef.current.pttHeld);
+    setPttLatched(pttMicRef.current.pttLatched);
     setIsSendingRtty(false);
     setIsSendingJtty(false);
     setIsSendingSstv(false);
@@ -1645,7 +1739,7 @@ export default function App() {
       setMicLevelDb(-55.0);
       setAlcPct(12);
     }
-  }, [clearDigitalTimers]);
+  }, [clearDigitalTimers, mode]);
 
   useEffect(() => {
     return () => {
@@ -1664,52 +1758,60 @@ export default function App() {
   }, [clearCwTimers, clearDigitalTimers]);
 
   const handleTogglePower = useCallback(() => {
-    setIsPoweredOn((prev) => {
-      const next = !prev;
-      pttMicRef.current = setPowerState(pttMicRef.current, next);
-      if (!next) {
-        clearCwTimers();
-        clearDigitalTimers();
-        if (atuTimerRef.current !== null) {
-          window.clearTimeout(atuTimerRef.current);
-          atuTimerRef.current = null;
-        }
-        if (sstvRxSweepRef.current !== null) {
-          window.clearInterval(sstvRxSweepRef.current);
-          sstvRxSweepRef.current = null;
-        }
-        audioEngineRef.current?.stopMorseSequence();
-        audioEngineRef.current?.stopMicrophone();
-        audioEngineRef.current?.setTransmitting(false);
-        isSendingCwRef.current = false;
-        isTransmittingRef.current = false;
-        setIsTuningAtu(false);
-        setPttHeld(false);
-        setPttLatched(false);
-        setIsSendingCw(false);
-        setIsSendingRtty(false);
-        setIsSendingJtty(false);
-        setIsSendingSstv(false);
-        setIsSendingFt8(false);
-        setCwTxProgress(0);
-        setSstvTxProgress(0);
-        setIsTransmitting(false);
-        setMicEnabled(false);
-        setMicRms(0);
-        setMicLevelDb(-55.0);
-        setAlcPct(12);
-      } else {
-        audioEngineRef.current?.ensureContext();
+    const next = !isPoweredOnRef.current;
+    isPoweredOnRef.current = next;
+    pttMicRef.current = setPowerState(pttMicRef.current, next);
+    if (!next) {
+      clearCwTimers();
+      clearDigitalTimers();
+      if (atuTimerRef.current !== null) {
+        window.clearTimeout(atuTimerRef.current);
+        atuTimerRef.current = null;
       }
-      return next;
-    });
+      if (sstvRxSweepRef.current !== null) {
+        window.clearInterval(sstvRxSweepRef.current);
+        sstvRxSweepRef.current = null;
+      }
+      audioEngineRef.current?.stopMorseSequence();
+      audioEngineRef.current?.stopMicrophone();
+      audioEngineRef.current?.setTransmitting(false);
+      isSendingCwRef.current = false;
+      isTransmittingRef.current = false;
+      setIsTuningAtu(false);
+      setPttHeld(false);
+      setPttLatched(false);
+      setIsSendingCw(false);
+      setIsSendingRtty(false);
+      setIsSendingJtty(false);
+      setIsSendingSstv(false);
+      setIsSendingFt8(false);
+      setCwTxProgress(0);
+      setSstvTxProgress(0);
+      setIsTransmitting(false);
+      setMicEnabled(false);
+      setMicRms(0);
+      setMicLevelDb(-55.0);
+      setAlcPct(12);
+    } else {
+      // Unlock Web Audio synchronously inside the direct Power button click event stack
+      void audioEngineRef.current?.unlockFromUserGesture();
+    }
+    setIsPoweredOn(next);
   }, [clearCwTimers, clearDigitalTimers]);
 
   const handleEnableAudio = useCallback(() => {
-    if (!isPoweredOn) return;
-    audioEngineRef.current?.ensureContext();
-    setAudioEnabled((prev) => !prev);
-  }, [isPoweredOn]);
+    const runningNow = audioEngineRef.current?.isRunning() ?? false;
+    const justUnlocked = runningNow && performance.now() - audioUnlockedAtRef.current < 400;
+    const action = resolveAudioToggleAction(
+      isPoweredOnRef.current,
+      audioEnabledRef.current,
+      runningNow && !justUnlocked
+    );
+    if (action.shouldUnlock) {
+      void audioEngineRef.current?.unlockFromUserGesture();
+    }
+    setAudioEnabled(action.nextAudioEnabled);
+  }, []);
 
   // Hard invariant: never allow microphone capture while in RX or powered off
   useEffect(() => {
@@ -1810,13 +1912,34 @@ export default function App() {
     setChecklist((c) => ({ ...c, transmittedOrCw: true }));
 
     if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL') {
-      audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign);
+      const isSingleShotFt8 = shouldAutoStopModeAfterSingleTx(mode);
+      let completed = false;
+      const onFt8Complete = () => {
+        if (completed) return;
+        completed = true;
+        finishFt8Transmission();
+      };
+      if (isSingleShotFt8) {
+        clearDigitalTimers();
+        setIsSendingFt8(true);
+        digitalTimerRef.current = window.setTimeout(onFt8Complete, FT8_TX_DURATION_MS + 150);
+      }
+      audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign, {
+        jttyConfig: jttyConfigRef.current,
+        activeModuleTab: activeModuleTabRef.current,
+        ft8AudioFreqHz: ft8AudioFreqRef.current,
+        sstvMode: sstvModeRef.current,
+        qthGrid: qthRef.current.grid,
+        onSingleTxEnded: isSingleShotFt8 ? onFt8Complete : undefined,
+      });
       setMicLevelDb(-9.5);
       setAlcPct(62);
     }
 
-    void startMicCaptureForPtt(nextState.sessionId);
-  }, [mode, callsign, startMicCaptureForPtt]);
+    if (!shouldAutoStopModeAfterSingleTx(mode)) {
+      void startMicCaptureForPtt(nextState.sessionId);
+    }
+  }, [mode, callsign, startMicCaptureForPtt, clearDigitalTimers, finishFt8Transmission]);
 
   const handleTogglePttLatch = useCallback(() => {
     if (!isPoweredOnRef.current) return;
@@ -1836,12 +1959,33 @@ export default function App() {
       setChecklist((c) => ({ ...c, transmittedOrCw: true }));
 
       if (mode === 'CW' || mode === 'RTTY' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL') {
-        audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign);
+        const isSingleShotFt8 = shouldAutoStopModeAfterSingleTx(mode);
+        let completed = false;
+        const onFt8Complete = () => {
+          if (completed) return;
+          completed = true;
+          finishFt8Transmission();
+        };
+        if (isSingleShotFt8) {
+          clearDigitalTimers();
+          setIsSendingFt8(true);
+          digitalTimerRef.current = window.setTimeout(onFt8Complete, FT8_TX_DURATION_MS + 150);
+        }
+        audioEngineRef.current?.startContinuousModeTxTone(mode, rttyConfigRef.current, callsign, {
+          jttyConfig: jttyConfigRef.current,
+          activeModuleTab: activeModuleTabRef.current,
+          ft8AudioFreqHz: ft8AudioFreqRef.current,
+          sstvMode: sstvModeRef.current,
+          qthGrid: qthRef.current.grid,
+          onSingleTxEnded: isSingleShotFt8 ? onFt8Complete : undefined,
+        });
         setMicLevelDb(-9.5);
         setAlcPct(62);
       }
 
-      void startMicCaptureForPtt(nextState.sessionId);
+      if (!shouldAutoStopModeAfterSingleTx(mode)) {
+        void startMicCaptureForPtt(nextState.sessionId);
+      }
     } else {
       clearCwTimers();
       clearDigitalTimers();
@@ -1863,7 +2007,7 @@ export default function App() {
       setMicLevelDb(-55.0);
       setAlcPct(12);
     }
-  }, [mode, callsign, startMicCaptureForPtt, clearCwTimers, clearDigitalTimers]);
+  }, [mode, callsign, startMicCaptureForPtt, clearCwTimers, clearDigitalTimers, finishFt8Transmission]);
 
   // Global keyboard Hold-to-Talk + safety release on window pointerup/cancel/blur/visibilitychange/pagehide
   useEffect(() => {
@@ -1965,31 +2109,9 @@ export default function App() {
     [currentFreqHz, setActiveFrequency]
   );
 
-  const handleSelectMode = useCallback((nextMode: RadioMode) => {
-    setMode(nextMode);
-    if (nextMode === 'CW') {
-      setFilterWidthKhz(0.5);
-      setActiveModuleTab('cw');
-    } else if (nextMode === 'RTTY') {
-      setFilterWidthKhz(1.0);
-      if (activeModuleTabRef.current !== 'jtty') {
-        setActiveModuleTab('rtty');
-      }
-    } else if (nextMode === 'SSTV') {
-      setFilterWidthKhz(2.4);
-      setActiveModuleTab('sstv');
-    } else if (nextMode === 'FT8' || nextMode === 'DIGITAL') {
-      setFilterWidthKhz(2.4);
-      setActiveModuleTab('ft8');
-    } else if (nextMode === 'FM') {
-      setFilterWidthKhz(6.0);
-    } else if (nextMode === 'AM') {
-      setFilterWidthKhz(4.0);
-    } else {
-      setFilterWidthKhz(2.4);
-    }
-
-    if (isTransmittingRef.current && isPoweredOnRef.current) {
+  const syncLiveTxToneForMode = useCallback(
+    (nextMode: RadioMode, nextTab: WorkspaceModuleTab) => {
+      if (!isTransmittingRef.current || !isPoweredOnRef.current) return;
       if (
         nextMode === 'CW' ||
         nextMode === 'RTTY' ||
@@ -1997,12 +2119,106 @@ export default function App() {
         nextMode === 'FT8' ||
         nextMode === 'DIGITAL'
       ) {
-        audioEngineRef.current?.startContinuousModeTxTone(nextMode, rttyConfigRef.current, callsign);
+        const isSingleShotFt8 = shouldAutoStopModeAfterSingleTx(nextMode);
+        let completed = false;
+        const onFt8Complete = () => {
+          if (completed) return;
+          completed = true;
+          finishFt8Transmission();
+        };
+        if (isSingleShotFt8) {
+          clearDigitalTimers();
+          setIsSendingFt8(true);
+          digitalTimerRef.current = window.setTimeout(onFt8Complete, FT8_TX_DURATION_MS + 150);
+        } else {
+          setIsSendingFt8(false);
+        }
+        audioEngineRef.current?.startContinuousModeTxTone(nextMode, rttyConfigRef.current, callsign, {
+          jttyConfig: jttyConfigRef.current,
+          activeModuleTab: nextTab,
+          ft8AudioFreqHz: ft8AudioFreqRef.current,
+          sstvMode: sstvModeRef.current,
+          qthGrid: qthRef.current.grid,
+          onSingleTxEnded: isSingleShotFt8 ? onFt8Complete : undefined,
+        });
       } else {
+        setIsSendingFt8(false);
         audioEngineRef.current?.stopMorseSequence();
       }
-    }
-  }, [callsign]);
+    },
+    [callsign, clearDigitalTimers, finishFt8Transmission]
+  );
+
+  const handleSelectDigitalMode = useCallback(
+    (digitalId: DigitalModeSwitchId) => {
+      const spec = getDigitalModeSwitchSpec(digitalId);
+      setMode(spec.radioMode);
+      setFilterWidthKhz(spec.defaultFilterKhz);
+      activeModuleTabRef.current = spec.targetTab;
+      setActiveModuleTab(spec.targetTab);
+      syncLiveTxToneForMode(spec.radioMode, spec.targetTab);
+    },
+    [syncLiveTxToneForMode]
+  );
+
+  const handleSelectMode = useCallback(
+    (nextMode: RadioMode) => {
+      let nextTab = activeModuleTabRef.current;
+      setMode(nextMode);
+      if (nextMode === 'CW') {
+        setFilterWidthKhz(0.5);
+        nextTab = 'cw';
+        activeModuleTabRef.current = nextTab;
+        setActiveModuleTab(nextTab);
+      } else if (nextMode === 'RTTY') {
+        setFilterWidthKhz(1.0);
+        if (activeModuleTabRef.current !== 'jtty') {
+          nextTab = 'rtty';
+          activeModuleTabRef.current = nextTab;
+          setActiveModuleTab(nextTab);
+        }
+      } else if (nextMode === 'SSTV') {
+        setFilterWidthKhz(2.4);
+        nextTab = 'sstv';
+        activeModuleTabRef.current = nextTab;
+        setActiveModuleTab(nextTab);
+      } else if (nextMode === 'FT8') {
+        setFilterWidthKhz(2.4);
+        nextTab = 'ft8';
+        activeModuleTabRef.current = nextTab;
+        setActiveModuleTab(nextTab);
+      } else if (nextMode === 'DIGITAL') {
+        setFilterWidthKhz(2.4);
+        nextTab = 'waterfall';
+        activeModuleTabRef.current = nextTab;
+        setActiveModuleTab(nextTab);
+      } else if (nextMode === 'FM') {
+        setFilterWidthKhz(6.0);
+      } else if (nextMode === 'AM') {
+        setFilterWidthKhz(4.0);
+      } else {
+        setFilterWidthKhz(2.4);
+      }
+
+      syncLiveTxToneForMode(nextMode, nextTab);
+    },
+    [syncLiveTxToneForMode]
+  );
+
+  const handleChangeModuleTab = useCallback(
+    (tab: WorkspaceModuleTab) => {
+      activeModuleTabRef.current = tab;
+      setActiveModuleTab(tab);
+      const matchedDigital = resolveDigitalSwitchForTab(tab);
+      if (matchedDigital) {
+        const spec = getDigitalModeSwitchSpec(matchedDigital);
+        setMode(spec.radioMode);
+        setFilterWidthKhz(spec.defaultFilterKhz);
+        syncLiveTxToneForMode(spec.radioMode, tab);
+      }
+    },
+    [syncLiveTxToneForMode]
+  );
 
   const handleTuneToFrequency = useCallback(
     (hz: number, nextMode?: RadioMode) => {
@@ -2486,6 +2702,8 @@ export default function App() {
       setIsSendingSstv(false);
       setSstvTxProgress(0);
       pttMicRef.current = beginAutomatedTx(pttMicRef.current);
+      setPttHeld(false);
+      setPttLatched(false);
       setMode('FT8');
       setFilterWidthKhz(2.4);
       audioEngineRef.current?.ensureContext();
@@ -2513,7 +2731,13 @@ export default function App() {
 
       const tones = encodeFt8Tones(clean);
       const ft8SidetoneGain = Number((0.26 * txAntennaAudioRef.current.sidetoneGainScale).toFixed(4));
-      audioEngineRef.current?.playFt8Sequence(tones, audioFreqHz, ft8SidetoneGain, true);
+      let completed = false;
+      const onFt8Complete = () => {
+        if (completed) return;
+        completed = true;
+        finishFt8Transmission();
+      };
+      audioEngineRef.current?.playFt8Sequence(tones, audioFreqHz, ft8SidetoneGain, true, false, onFt8Complete);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -2526,18 +2750,10 @@ export default function App() {
         );
       }
 
-      digitalTimerRef.current = window.setTimeout(() => {
-        audioEngineRef.current?.stopMorseSequence();
-        pttMicRef.current = endAutomatedTx(pttMicRef.current);
-        setIsSendingFt8(false);
-        if (!pttMicRef.current.isTransmitting) {
-          audioEngineRef.current?.setTransmitting(false);
-          isTransmittingRef.current = false;
-          setIsTransmitting(false);
-        }
-      }, 4400);
+      ft8AudioFreqRef.current = audioFreqHz;
+      digitalTimerRef.current = window.setTimeout(onFt8Complete, FT8_TX_DURATION_MS + 120);
     },
-    [activeBand, callsign, currentFreqHz, clearCwTimers, clearDigitalTimers]
+    [activeBand, callsign, currentFreqHz, clearCwTimers, clearDigitalTimers, finishFt8Transmission]
   );
 
   const handleJoinAndTuneStation = useCallback(
@@ -2637,6 +2853,16 @@ export default function App() {
   }, []);
 
   const chassisRef = useRef<HTMLDivElement | null>(null);
+  const [isInstalledStandalone, setIsInstalledStandalone] = useState<boolean>(() =>
+    isInstalledStandaloneDisplay()
+  );
+  const [isTouchViewport, setIsTouchViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && window.innerWidth <= 1024)
+    );
+  });
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => {
     if (typeof window === 'undefined') return { w: 1280, h: 800 };
     return {
@@ -2649,21 +2875,73 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncViewport = () => {
-      setViewportSize({
-        w: Math.round(window.visualViewport?.width ?? window.innerWidth),
-        h: Math.round(window.visualViewport?.height ?? window.innerHeight),
-      });
+      const nextW = Math.round(window.visualViewport?.width ?? window.innerWidth);
+      const nextH = Math.round(window.visualViewport?.height ?? window.innerHeight);
+      setViewportSize({ w: nextW, h: nextH });
+      setIsInstalledStandalone(isInstalledStandaloneDisplay());
+      setIsTouchViewport(
+        (window.matchMedia?.('(pointer: coarse)').matches ?? false) ||
+          (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && Math.min(nextW, nextH) <= 1024)
+      );
     };
+    const standaloneMq = window.matchMedia?.('(display-mode: standalone)');
+    const fullscreenMq = window.matchMedia?.('(display-mode: fullscreen)');
     syncViewport();
     window.addEventListener('resize', syncViewport);
     window.addEventListener('orientationchange', syncViewport);
     window.visualViewport?.addEventListener('resize', syncViewport);
+    standaloneMq?.addEventListener?.('change', syncViewport);
+    fullscreenMq?.addEventListener?.('change', syncViewport);
     return () => {
       window.removeEventListener('resize', syncViewport);
       window.removeEventListener('orientationchange', syncViewport);
       window.visualViewport?.removeEventListener('resize', syncViewport);
+      standaloneMq?.removeEventListener?.('change', syncViewport);
+      fullscreenMq?.removeEventListener?.('change', syncViewport);
     };
   }, []);
+
+  // When running as an installed standalone PWA, lock screen orientation to landscape
+  // and gently expand desktop standalone windows if opened narrower than tall.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isInstalledStandalone) return;
+    let locked = false;
+    const tryLock = () => {
+      void lockInstalledLandscapeOrientation().then((ok) => {
+        if (ok) locked = true;
+      });
+    };
+    tryLock();
+
+    // Desktop standalone window: ensure landscape window proportions on launch if browser permits resizeTo
+    if (!isTouchViewport && window.innerWidth < window.innerHeight && typeof window.resizeTo === 'function') {
+      try {
+        const targetW = Math.min(window.screen?.availWidth ?? 1280, Math.max(1220, window.outerWidth));
+        const targetH = Math.min(window.screen?.availHeight ?? 800, Math.max(700, Math.min(window.outerHeight, 780)));
+        if (targetW > targetH) {
+          window.resizeTo(targetW, targetH);
+        }
+      } catch {
+        // Browsers may disallow programmatic resize; CSS landscape layout fallback handles it.
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') tryLock();
+    };
+    const onFirstGesture = () => {
+      if (!locked) tryLock();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('orientationchange', tryLock);
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true });
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('orientationchange', tryLock);
+      window.removeEventListener('pointerdown', onFirstGesture);
+    };
+  }, [isInstalledStandalone, isTouchViewport]);
 
   useEffect(() => {
     const el = chassisRef.current;
@@ -2681,19 +2959,23 @@ export default function App() {
     return () => observer.disconnect();
   }, []);
 
-  const isLandscapeViewport = viewportSize.w > viewportSize.h;
-  const landscapeScale =
-    isLandscapeViewport && chassisNatural.w > 0 && chassisNatural.h > 0
-      ? Math.min(
-          1,
-          Math.max(0.25, (viewportSize.w - 8) / chassisNatural.w),
-          Math.max(0.25, (viewportSize.h - 8) / chassisNatural.h)
-        )
-      : 1;
+  const landscapeLayout = computeInstalledLandscapeLayout({
+    viewportW: viewportSize.w,
+    viewportH: viewportSize.h,
+    chassisW: chassisNatural.w,
+    chassisH: chassisNatural.h,
+    isInstalledStandalone,
+    isTouchDevice: isTouchViewport,
+  });
+  const isLandscapeViewport = landscapeLayout.useLandscapeLayout;
+  const landscapeScale = landscapeLayout.scale;
+  const isRotatedLandscapeStage = landscapeLayout.rotateDeg === 90;
 
   return (
     <div
       data-testid="radio-viewport-shell"
+      data-force-landscape={landscapeLayout.forceLandscapeAttr ? 'true' : undefined}
+      data-landscape-rotated={isRotatedLandscapeStage ? 'true' : undefined}
       className={
         isLandscapeViewport
           ? 'h-dvh w-screen overflow-hidden bg-[#04070c] flex items-center justify-center p-1 text-slate-100'
@@ -2702,29 +2984,50 @@ export default function App() {
     >
       <div
         style={
-          isLandscapeViewport
+          isRotatedLandscapeStage
             ? {
-                width: Math.floor(chassisNatural.w * landscapeScale),
-                height: Math.floor(chassisNatural.h * landscapeScale),
+                width: landscapeLayout.stageWidth,
+                height: landscapeLayout.stageHeight,
+                transform: 'rotate(90deg)',
+                transformOrigin: 'center center',
+                paddingLeft: 'max(4px, env(safe-area-inset-top))',
+                paddingRight: 'max(4px, env(safe-area-inset-bottom))',
               }
             : undefined
         }
-        className={isLandscapeViewport ? 'relative shrink-0' : 'w-full max-w-[1160px]'}
+        className={
+          isRotatedLandscapeStage
+            ? 'shrink-0 flex items-center justify-center p-1'
+            : isLandscapeViewport
+              ? 'contents'
+              : 'w-full max-w-[1160px]'
+        }
       >
         <div
-          ref={chassisRef}
           style={
-            isLandscapeViewport && landscapeScale < 0.999
+            isLandscapeViewport
               ? {
-                  transform: `scale(${landscapeScale})`,
-                  transformOrigin: 'top left',
+                  width: Math.floor(chassisNatural.w * landscapeScale),
+                  height: Math.floor(chassisNatural.h * landscapeScale),
                 }
               : undefined
           }
-          className={`${
-            isLandscapeViewport ? 'w-[1160px]' : 'w-full max-w-[1160px]'
-          } sdr-chassis rounded-xl border border-[#1f3147] shadow-[0_24px_64px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col`}
+          className={isLandscapeViewport ? 'relative shrink-0' : 'w-full max-w-[1160px]'}
         >
+          <div
+            ref={chassisRef}
+            style={
+              isLandscapeViewport && landscapeScale < 0.999
+                ? {
+                    transform: `scale(${landscapeScale})`,
+                    transformOrigin: 'top left',
+                  }
+                : undefined
+            }
+            className={`${
+              isLandscapeViewport ? 'w-[1160px]' : 'w-full max-w-[1160px]'
+            } sdr-chassis rounded-xl border border-[#1f3147] shadow-[0_24px_64px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col`}
+          >
         <HeaderBar
           wsStatus={wsStatus}
           serverId={serverId}
@@ -2733,6 +3036,7 @@ export default function App() {
           peerCount={Math.max(1, remotePeers.length)}
           propagation={propagation}
           audioEnabled={audioEnabled}
+          audioRunning={audioRunning}
           isPoweredOn={isPoweredOn}
           onTogglePower={handleTogglePower}
           onToggleAudio={handleEnableAudio}
@@ -2899,7 +3203,9 @@ export default function App() {
                 frequencyHz={currentFreqHz}
                 onTuneDelta={handleTuneDelta}
                 mode={mode}
+                activeModuleTab={activeModuleTab}
                 onSelectMode={handleSelectMode}
+                onSelectDigitalMode={handleSelectDigitalMode}
                 isTransmitting={isTransmitting}
                 ritHz={ritHz}
                 xitHz={xitHz}
@@ -2917,6 +3223,7 @@ export default function App() {
               {/* PTT & Microphone Section (Positioned on upper-middle control deck) */}
               <PttMicPanel
                 mode={mode}
+                activeModuleTab={activeModuleTab}
                 isPoweredOn={isPoweredOn}
                 micEnabled={micEnabled && isTransmitting && isPoweredOn}
                 micLevelDb={isPoweredOn ? micLevelDb : -55}
@@ -2931,7 +3238,7 @@ export default function App() {
               {/* Group Switcher: Waterfall, CW, RTTY, JTTY, SSTV, FT8, Live Cluster, Prop Map */}
               <CenterModeSwitcher
                 activeTab={activeModuleTab}
-                onChangeTab={setActiveModuleTab}
+                onChangeTab={handleChangeModuleTab}
                 isPoweredOn={isPoweredOn}
                 callsign={callsign}
                 qth={qth}
@@ -3015,13 +3322,20 @@ export default function App() {
                 onSendSstv={handleSendSstv}
                 onLoopbackDecodeSstv={handleLoopbackSstv}
                 onSelectRxGalleryItem={handleSelectRxGalleryItem}
+                onChangeSstvMode={(nextSstvMode) => {
+                  sstvModeRef.current = nextSstvMode;
+                }}
                 ft8Log={ft8Log}
                 isSendingFt8={isSendingFt8 && isPoweredOn}
                 onSendFt8={handleSendFt8}
+                onChangeFt8AudioFreq={(hz) => {
+                  ft8AudioFreqRef.current = hz;
+                }}
                 clusterSpots={clusterSpots}
                 onJoinAndTuneStation={handleJoinAndTuneStation}
                 onPostClusterSpot={handlePostClusterSpot}
                 propagation={propagation}
+                txPowerW={paResult.paActive ? paResult.outputPowerW : txPowerW}
                 onOpenPropagation={() => {
                   setShowPropModal(true);
                   setChecklist((c) => ({ ...c, checkedPropagation: true }));
@@ -3032,7 +3346,7 @@ export default function App() {
             </div>
 
             {/* Right Column: World Map + DSP Buttons + ATU + QSO Log */}
-            <aside className="flex flex-col gap-1 w-full landscape:w-[222px] lg:w-[222px] shrink-0">
+            <aside className="flex flex-col gap-1 w-full landscape:w-[244px] lg:w-[252px] shrink-0">
               <WorldMapPanel
                 qth={qth}
                 rotorHeadingDeg={rotorHeadingDeg}
@@ -3110,14 +3424,15 @@ export default function App() {
             )}
           </div>
         </footer>
+          </div>
         </div>
-      </div>
 
       {/* Modals */}
       <PropagationModal
         open={showPropModal}
         conditions={propagation}
         qth={qth}
+        txPowerW={paResult.paActive ? paResult.outputPowerW : txPowerW}
         onChange={handleUpdatePropagation}
         onRefreshHourly={() => void handleRefreshHourlyPropagation()}
         isRefreshingHourly={isRefreshingHourlyProp}
@@ -3160,13 +3475,18 @@ export default function App() {
         qth={qth}
         txPowerW={txPowerW}
         compressionPct={compressionPct}
+        sMeterDbPerStep={sMeterDbPerStep}
+        currentNoiseFloorDbm={localNoiseFloorDbm}
+        activeBand={activeBand}
         onSave={(next) => {
           const finalCall = callsignPermanent ? callsign : next.callsign;
           const clampedPower = Math.min(MAX_TX_POWER_W, Math.max(MIN_TX_POWER_W, next.txPowerW));
+          const clampedSMeterStep = clampSMeterDbPerStep(next.sMeterDbPerStep);
           setCallsign(finalCall);
           setQth(next.qth);
           setTxPowerW(clampedPower);
           setCompressionPct(next.compressionPct);
+          setSMeterDbPerStep(clampedSMeterStep);
           saveStationProfile({
             callsign: finalCall,
             callsignPermanent,
@@ -3175,6 +3495,7 @@ export default function App() {
             txPowerW: clampedPower,
             powerVersion: 2,
             compressionPct: next.compressionPct,
+            sMeterDbPerStep: clampedSMeterStep,
           });
         }}
         onOpenCallsignRegistry={() => setShowCallsignModal(true)}
@@ -3224,6 +3545,9 @@ export default function App() {
         checklist={checklist}
         onClose={() => setShowLearnModal(false)}
       />
+
+      <OfflineIndicator />
+      </div>
     </div>
   );
 }

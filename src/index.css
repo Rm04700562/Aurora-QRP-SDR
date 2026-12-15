@@ -1,5 +1,14 @@
 @import "tailwindcss";
 
+@custom-variant landscape {
+  @media (orientation: landscape) {
+    @slot;
+  }
+  [data-force-landscape="true"] & {
+    @slot;
+  }
+}
+
 @layer base {
   :root {
     --font-display: 'Chakra Petch', sans-serif;
@@ -47,6 +56,11 @@
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
+}
+
+/* Mask access-key text visually in Chromium/Edge/WebKit without triggering OS/browser login prompts */
+.masked-secret-input {
+  -webkit-text-security: disc;
 }
 
 @media (max-width: 639px) {

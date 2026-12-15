@@ -2,18 +2,25 @@ import { morseTimeline, PropagationRating } from '../radio/physics';
 import { shouldSampleBasebandSpectrum } from '../radio/waterfall';
 import {
   encodeFt8Tones,
+  FT8_SYMBOL_MS,
+  FT8_TONE_SPACING_HZ,
   generateSstvTestPattern,
   getJttyMarkSpaceFreqs,
   getRttyMarkSpaceFreqs,
   JttyCodecConfig,
   jttyMarkSpaceTimeline,
+  PSK31_CARRIER_HZ,
+  psk31DurationMs,
   RttyCodecConfig,
   rttyMarkSpaceTimeline,
   SSTV_HEIGHT,
+  SSTV_MODE_SPECS,
   SSTV_WIDTH,
-  synthesizeSstvAudioPcm,
+  synthesizeFt8AudioPcm,
+  synthesizePsk31AudioPcm,
+  synthesizeSstvTxAudioPcm,
 } from '../radio/digitalModes';
-import { RadioMode, SstvModeId } from '../types/radio';
+import { RadioMode, SstvModeId, WorkspaceModuleTab } from '../types/radio';
 import { isRetryableMicConstraintError, shouldUnlockAudioState } from '../utils/browserCompat';
 import {
   applyNoiseBlankerBuffer,
@@ -93,9 +100,10 @@ export class SdrAudioEngine {
   private activeToneGain: GainNode | null = null;
   private activeToneBufferSrc: AudioBufferSourceNode | null = null;
   private continuousLoopTimer: number | null = null;
+  private toneSequenceEpoch = 0;
 
   private toneTelemetry: {
-    mode: 'IDLE' | 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8';
+    mode: 'IDLE' | 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8' | 'DIGITAL';
     markActive: boolean;
     freqHz: number;
     activeUntilMs: number;
@@ -115,6 +123,19 @@ export class SdrAudioEngine {
     startMs: number;
     endMs: number;
     segs: Array<{ endOffsetMs: number; on: boolean }>;
+  } | null = null;
+  private activeFt8Playback: {
+    startMs: number;
+    endMs: number;
+    baseFreqHz: number;
+    tones: number[];
+    symbolMs: number;
+  } | null = null;
+  private activeSstvPlayback: {
+    startMs: number;
+    endMs: number;
+    loopDurationMs: number;
+    loop: boolean;
   } | null = null;
   private rxSignalActiveUntilMs = 0;
 
@@ -139,12 +160,42 @@ export class SdrAudioEngine {
     isPoweredOn: true,
   };
 
+  private audioStateListeners = new Set<(running: boolean) => void>();
+
+  private notifyRunningState() {
+    const running = this.isRunning();
+    for (const listener of this.audioStateListeners) {
+      listener(running);
+    }
+  }
+
+  public isRunning(): boolean {
+    return this.ctx?.state === 'running';
+  }
+
+  public subscribeRunningState(listener: (running: boolean) => void): () => void {
+    this.audioStateListeners.add(listener);
+    listener(this.isRunning());
+    return () => {
+      this.audioStateListeners.delete(listener);
+    };
+  }
+
   public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
+    if (this.ctx && this.ctx.state === 'closed') {
+      this.ctx = null;
+    }
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
+      this.ctx.onstatechange = () => {
+        if (this.ctx?.state === 'running') {
+          this.updateParams(this.currentParams);
+        }
+        this.notifyRunningState();
+      };
 
       this.noiseBlankerShaper = this.ctx.createWaveShaper();
       this.noiseBlankerShaper.oversample = 'none';
@@ -281,6 +332,7 @@ export class SdrAudioEngine {
       this.noiseSource.start();
       this.impulseSource.start();
       this.updateParams(this.currentParams);
+      this.notifyRunningState();
     }
 
     if (shouldUnlockAudioState(this.ctx.state)) {
@@ -288,10 +340,49 @@ export class SdrAudioEngine {
         .resume()
         .then(() => {
           this.updateParams(this.currentParams);
+          this.notifyRunningState();
         })
-        .catch(() => {});
+        .catch(() => {
+          this.notifyRunningState();
+        });
     }
     return this.ctx;
+  }
+
+  public unlockFromUserGesture(): Promise<boolean> {
+    const ctx = this.ensureContext();
+    if (!ctx) return Promise.resolve(false);
+    if (ctx.state === 'running') {
+      this.updateParams(this.currentParams);
+      this.notifyRunningState();
+      return Promise.resolve(true);
+    }
+    // Prime 1-frame silent buffer synchronously inside user gesture for WebKit/Safari/iOS audio unlock
+    try {
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // Ignore if context is already starting
+    }
+    try {
+      const resumePromise = ctx.resume();
+      return resumePromise
+        .then(() => {
+          this.updateParams(this.currentParams);
+          this.notifyRunningState();
+          return ctx.state === 'running';
+        })
+        .catch(() => {
+          this.notifyRunningState();
+          return false;
+        });
+    } catch {
+      this.notifyRunningState();
+      return Promise.resolve(false);
+    }
   }
 
   public async resumeIfNeeded(): Promise<boolean> {
@@ -302,9 +393,11 @@ export class SdrAudioEngine {
         await ctx.resume();
         this.updateParams(this.currentParams);
       } catch {
+        this.notifyRunningState();
         return false;
       }
     }
+    this.notifyRunningState();
     return ctx.state === 'running';
   }
 
@@ -700,6 +793,38 @@ export class SdrAudioEngine {
         freqHz: cur ? cur.freqHz : 2125,
       };
     }
+    if (this.activeFt8Playback && now <= this.activeFt8Playback.endMs) {
+      const elapsed = Math.max(0, now - this.activeFt8Playback.startMs);
+      const symIdx = Math.min(
+        this.activeFt8Playback.tones.length - 1,
+        Math.floor(elapsed / Math.max(1, this.activeFt8Playback.symbolMs))
+      );
+      const toneIdx = this.activeFt8Playback.tones[symIdx] ?? 0;
+      return {
+        mode: 'FT8' as const,
+        markActive: true,
+        freqHz: this.activeFt8Playback.baseFreqHz + toneIdx * FT8_TONE_SPACING_HZ,
+      };
+    }
+    if (this.activeSstvPlayback && now <= this.activeSstvPlayback.endMs) {
+      const rawElapsed = Math.max(0, now - this.activeSstvPlayback.startMs);
+      const elapsed = this.activeSstvPlayback.loop
+        ? rawElapsed % Math.max(1000, this.activeSstvPlayback.loopDurationMs)
+        : rawElapsed;
+      // Exact VIS header timing: 0..300ms 1900Hz, 300..310ms 1200Hz, 310..610ms 1900Hz, 610..910ms VIS bits/sync, >910ms scanlines
+      let freqHz = 1900;
+      if (elapsed < 300) freqHz = 1900;
+      else if (elapsed < 310) freqHz = 1200;
+      else if (elapsed < 610) freqHz = 1900;
+      else if (elapsed < 640 || (elapsed >= 880 && elapsed < 910)) freqHz = 1200;
+      else if (elapsed < 880) freqHz = Math.floor((elapsed - 640) / 30) % 2 === 0 ? 1100 : 1300;
+      else freqHz = 1900 + Math.round(320 * Math.sin(elapsed * 0.015));
+      return {
+        mode: 'SSTV' as const,
+        markActive: true,
+        freqHz,
+      };
+    }
     if (now > this.toneTelemetry.activeUntilMs) {
       return { mode: 'IDLE' as const, markActive: true, freqHz: 0 };
     }
@@ -773,11 +898,13 @@ export class SdrAudioEngine {
     }
   }
 
-  public stopMorseSequence() {
-    this.clearContinuousLoop();
+  private stopActiveToneNodes() {
+    this.toneSequenceEpoch += 1;
     this.toneTelemetry = { mode: 'IDLE', markActive: true, freqHz: 0, activeUntilMs: 0 };
     this.activeRttyPlayback = null;
     this.activeCwPlayback = null;
+    this.activeFt8Playback = null;
+    this.activeSstvPlayback = null;
     if (!this.currentParams.isTransmitting) {
       this.rxSignalActiveUntilMs = 0;
     }
@@ -790,6 +917,7 @@ export class SdrAudioEngine {
       }
     }
     if (this.activeToneOsc) {
+      this.activeToneOsc.onended = null;
       try {
         this.activeToneOsc.stop(this.ctx ? this.ctx.currentTime + 0.02 : undefined);
       } catch {
@@ -797,6 +925,7 @@ export class SdrAudioEngine {
       }
     }
     if (this.activeToneBufferSrc) {
+      this.activeToneBufferSrc.onended = null;
       try {
         this.activeToneBufferSrc.stop(this.ctx ? this.ctx.currentTime + 0.02 : undefined);
       } catch {
@@ -808,6 +937,11 @@ export class SdrAudioEngine {
     this.activeToneBufferSrc = null;
   }
 
+  public stopMorseSequence() {
+    this.clearContinuousLoop();
+    this.stopActiveToneNodes();
+  }
+
   private scheduleTimedSequence(
     run: (ctx: AudioContext, dest: AudioNode) => void,
     isSidetone: boolean
@@ -815,7 +949,9 @@ export class SdrAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
+    const epoch = this.toneSequenceEpoch;
     const execute = () => {
+      if (epoch !== this.toneSequenceEpoch) return;
       const dest = isSidetone
         ? this.sidetoneGain ?? ctx.destination
         : this.rxHighpassFilter ?? this.bandpassFilter ?? this.masterGain ?? ctx.destination;
@@ -830,7 +966,7 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Plays synthesized CW Morse sidetone (on TX) or RX station audio.
+   * Plays synthesized CW Morse sidetone (on TX) or RX station audio with click-free 5 ms shaped keying.
    */
   public playMorseSequence(
     text: string,
@@ -860,14 +996,24 @@ export class SdrAudioEngine {
       const startT = t;
       let totalMs = 0;
       const indexedSegs: Array<{ endOffsetMs: number; on: boolean }> = [];
+      g.gain.setValueAtTime(0, startT);
+
       for (const ev of timeline) {
         const dur = ev.durationMs / 1000;
-        g.gain.setTargetAtTime(ev.on ? gainLevel : 0, t, 0.004);
+        const rampSec = Math.min(0.005, dur * 0.25);
+        if (ev.on) {
+          g.gain.setValueAtTime(0, t);
+          g.gain.linearRampToValueAtTime(gainLevel, t + rampSec);
+          g.gain.setValueAtTime(gainLevel, Math.max(t + rampSec, t + dur - rampSec));
+          g.gain.linearRampToValueAtTime(0, t + dur);
+        } else {
+          g.gain.setValueAtTime(0, t);
+        }
         t += dur;
         totalMs += ev.durationMs;
         indexedSegs.push({ endOffsetMs: totalMs, on: ev.on });
       }
-      g.gain.setTargetAtTime(0, t, 0.004);
+      g.gain.setValueAtTime(0, t);
 
       const nowMs = Date.now() + 20;
       this.activeCwPlayback = {
@@ -901,19 +1047,25 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Plays authentic configurable FSK RTTY tone stream (start + 5 Baudot bits + 1.5 stop).
+   * Plays authentic configurable FSK RTTY tone stream (start + 5 Baudot bits + 1.5 stop)
+   * with smooth phase-continuous ~2.2 ms FSK transitions and shaped attack/release.
    */
   public playRttySequence(
     text: string,
     gainLevel = 0.18,
     isSidetone = false,
-    config: Partial<RttyCodecConfig> = {}
+    config: Partial<RttyCodecConfig> = {},
+    preserveLoop = false
   ) {
     const segs = rttyMarkSpaceTimeline(text, config);
     if (segs.length === 0) return;
 
     const { markHz } = getRttyMarkSpaceFreqs(config);
-    this.stopMorseSequence();
+    if (preserveLoop) {
+      this.stopActiveToneNodes();
+    } else {
+      this.stopMorseSequence();
+    }
     this.scheduleTimedSequence((ctx, dest) => {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -930,13 +1082,25 @@ export class SdrAudioEngine {
       const startT = t;
       let totalMs = 0;
       const indexedSegs: Array<{ endOffsetMs: number; freqHz: number; isMark: boolean }> = [];
-      g.gain.setTargetAtTime(gainLevel, startT, 0.005);
+      g.gain.setValueAtTime(0, startT);
+      g.gain.linearRampToValueAtTime(gainLevel, startT + 0.006);
+
+      let prevFreqHz = segs[0]?.freqHz ?? markHz;
+      osc.frequency.setValueAtTime(prevFreqHz, startT);
 
       for (const seg of segs) {
-        osc.frequency.setValueAtTime(seg.freqHz, t);
+        const durSec = seg.durationMs / 1000;
+        if (seg.freqHz !== prevFreqHz) {
+          const rampSec = Math.min(0.0022, durSec * 0.18);
+          osc.frequency.setValueAtTime(prevFreqHz, t);
+          osc.frequency.linearRampToValueAtTime(seg.freqHz, t + rampSec);
+          prevFreqHz = seg.freqHz;
+        } else {
+          osc.frequency.setValueAtTime(seg.freqHz, t);
+        }
         totalMs += seg.durationMs;
         indexedSegs.push({ endOffsetMs: totalMs, freqHz: seg.freqHz, isMark: seg.isMark });
-        t += seg.durationMs / 1000;
+        t += durSec;
       }
 
       const nowMs = Date.now() + 20;
@@ -955,7 +1119,8 @@ export class SdrAudioEngine {
       if (!isSidetone) {
         this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, nowMs + totalMs + 80);
       }
-      g.gain.setTargetAtTime(0, t, 0.006);
+      g.gain.setValueAtTime(gainLevel, Math.max(startT + 0.006, t - 0.006));
+      g.gain.linearRampToValueAtTime(0, t + 0.004);
 
       osc.onended = () => {
         if (this.activeToneOsc === osc) {
@@ -973,19 +1138,25 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Plays authentic 6-unit JIS/Latin JTTY FSK tone stream (start + 6 data bits + 1.5 stop).
+   * Plays authentic 6-unit JIS/Latin JTTY FSK tone stream (start + 6 data bits + 1.5 stop)
+   * with smooth phase-continuous ~2.2 ms FSK transitions.
    */
   public playJttySequence(
     text: string,
     gainLevel = 0.18,
     isSidetone = false,
-    config: Partial<JttyCodecConfig> = {}
+    config: Partial<JttyCodecConfig> = {},
+    preserveLoop = false
   ) {
     const segs = jttyMarkSpaceTimeline(text, config);
     if (segs.length === 0) return;
 
     const { markHz } = getJttyMarkSpaceFreqs(config);
-    this.stopMorseSequence();
+    if (preserveLoop) {
+      this.stopActiveToneNodes();
+    } else {
+      this.stopMorseSequence();
+    }
     this.scheduleTimedSequence((ctx, dest) => {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -1002,13 +1173,25 @@ export class SdrAudioEngine {
       const startT = t;
       let totalMs = 0;
       const indexedSegs: Array<{ endOffsetMs: number; freqHz: number; isMark: boolean }> = [];
-      g.gain.setTargetAtTime(gainLevel, startT, 0.005);
+      g.gain.setValueAtTime(0, startT);
+      g.gain.linearRampToValueAtTime(gainLevel, startT + 0.006);
+
+      let prevFreqHz = segs[0]?.freqHz ?? markHz;
+      osc.frequency.setValueAtTime(prevFreqHz, startT);
 
       for (const seg of segs) {
-        osc.frequency.setValueAtTime(seg.freqHz, t);
+        const durSec = seg.durationMs / 1000;
+        if (seg.freqHz !== prevFreqHz) {
+          const rampSec = Math.min(0.0022, durSec * 0.18);
+          osc.frequency.setValueAtTime(prevFreqHz, t);
+          osc.frequency.linearRampToValueAtTime(seg.freqHz, t + rampSec);
+          prevFreqHz = seg.freqHz;
+        } else {
+          osc.frequency.setValueAtTime(seg.freqHz, t);
+        }
         totalMs += seg.durationMs;
         indexedSegs.push({ endOffsetMs: totalMs, freqHz: seg.freqHz, isMark: seg.isMark });
-        t += seg.durationMs / 1000;
+        t += durSec;
       }
 
       const nowMs = Date.now() + 20;
@@ -1027,7 +1210,8 @@ export class SdrAudioEngine {
       if (!isSidetone) {
         this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, nowMs + totalMs + 80);
       }
-      g.gain.setTargetAtTime(0, t, 0.006);
+      g.gain.setValueAtTime(gainLevel, Math.max(startT + 0.006, t - 0.006));
+      g.gain.linearRampToValueAtTime(0, t + 0.004);
 
       osc.onended = () => {
         if (this.activeToneOsc === osc) {
@@ -1045,63 +1229,144 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Plays 8-FSK FT8 tone sequence (base audio freq + 6.25 Hz * toneIndex).
+   * Plays authentic WSJT-X 8-GFSK FT8 tone sequence (79 symbols x 160 ms = 12.64 s,
+   * 6.25 Hz spacing, BT=2.0 Gaussian pulse shaping) at exact playbackRate = 1.0.
    */
-  public playFt8Sequence(tones: number[], baseFreqHz = 1250, gainLevel = 0.24, isSidetone = false) {
+  public playFt8Sequence(
+    tones: number[],
+    baseFreqHz = 1250,
+    gainLevel = 0.24,
+    isSidetone = false,
+    preserveLoop = false,
+    onEnded?: () => void
+  ) {
     if (tones.length === 0) return;
 
-    this.stopMorseSequence();
+    if (preserveLoop) {
+      this.stopActiveToneNodes();
+    } else {
+      this.stopMorseSequence();
+    }
     this.scheduleTimedSequence((ctx, dest) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = baseFreqHz + tones[0] * 6.25;
-      g.gain.value = 0;
-      osc.connect(g);
-      g.connect(dest);
+      const sampleRate = 24000;
+      const pcm = synthesizeFt8AudioPcm(tones, baseFreqHz, sampleRate, FT8_SYMBOL_MS);
+      const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
+      buffer.getChannelData(0).set(pcm);
 
-      this.activeToneOsc = osc;
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.loop = false; // Strictly single-shot: FT8 stops after every 12.64 s frame
+      src.playbackRate.value = 1.0; // Strictly 1.0 so exact 6.25 Hz spacing & audio offset are preserved
+
+      const g = ctx.createGain();
+      const startT = ctx.currentTime + 0.02;
+      g.gain.setValueAtTime(gainLevel, startT);
+
+      src.connect(g);
+      g.connect(dest);
+      this.activeToneBufferSrc = src;
       this.activeToneGain = g;
 
-      let t = ctx.currentTime + 0.02;
-      const startT = t;
-      const symSec = 0.055; // Compressed audio monitor cadence for responsive operator feedback
-      osc.frequency.setValueAtTime(baseFreqHz + tones[0] * 6.25, startT);
-      g.gain.setTargetAtTime(gainLevel, startT, 0.006);
-
-      for (const toneIdx of tones) {
-        osc.frequency.setValueAtTime(baseFreqHz + toneIdx * 6.25, t);
-        t += symSec;
-      }
-      g.gain.setTargetAtTime(0, t, 0.008);
-
-      const totalMs = tones.length * symSec * 1000;
+      const totalMs = tones.length * FT8_SYMBOL_MS;
+      const nowMs = Date.now() + 20;
+      this.activeFt8Playback = {
+        startMs: nowMs,
+        endMs: nowMs + totalMs + 80,
+        baseFreqHz,
+        tones: tones.slice(),
+        symbolMs: FT8_SYMBOL_MS,
+      };
       this.toneTelemetry = {
         mode: 'FT8',
         markActive: true,
-        freqHz: baseFreqHz,
-        activeUntilMs: Date.now() + totalMs + 80,
+        freqHz: baseFreqHz + (tones[0] ?? 0) * FT8_TONE_SPACING_HZ,
+        activeUntilMs: nowMs + totalMs + 80,
       };
       if (!isSidetone) {
-        this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, Date.now() + totalMs + 80);
+        this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, nowMs + totalMs + 80);
       }
 
-      osc.onended = () => {
-        if (this.activeToneOsc === osc) {
-          this.activeToneOsc = null;
+      src.onended = () => {
+        const wasActive = this.activeToneBufferSrc === src;
+        if (wasActive) {
+          this.activeToneBufferSrc = null;
           this.activeToneGain = null;
+          this.activeFt8Playback = null;
           this.toneTelemetry = { mode: 'IDLE', markActive: true, freqHz: 0, activeUntilMs: 0 };
         }
-        osc.disconnect();
+        src.disconnect();
         g.disconnect();
+        if (wasActive) {
+          onEnded?.();
+        }
       };
-      osc.start(startT);
-      osc.stop(t + 0.06);
+      src.start(startT);
     }, isSidetone);
   }
 
   /**
-   * Plays authentic image-derived SSTV audio (1900/1200 Hz VIS header + 1200 Hz sync + 1500..2300 Hz RGB scanlines).
+   * Plays authentic BPSK31 (31.25 baud Varicode, 1000 Hz carrier, raised-cosine 180° phase reversals)
+   * for DIGITAL mode at exact playbackRate = 1.0.
+   */
+  public playPsk31Sequence(
+    text: string,
+    carrierHz = PSK31_CARRIER_HZ,
+    gainLevel = 0.24,
+    isSidetone = false,
+    preserveLoop = false
+  ) {
+    if (preserveLoop) {
+      this.stopActiveToneNodes();
+    } else {
+      this.stopMorseSequence();
+    }
+    this.scheduleTimedSequence((ctx, dest) => {
+      const sampleRate = 24000;
+      const pcm = synthesizePsk31AudioPcm(text, carrierHz, sampleRate);
+      const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
+      buffer.getChannelData(0).set(pcm);
+
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.playbackRate.value = 1.0;
+
+      const g = ctx.createGain();
+      const startT = ctx.currentTime + 0.02;
+      g.gain.setValueAtTime(gainLevel, startT);
+
+      src.connect(g);
+      g.connect(dest);
+      this.activeToneBufferSrc = src;
+      this.activeToneGain = g;
+
+      const totalMs = Math.round((pcm.length / sampleRate) * 1000);
+      const nowMs = Date.now() + 20;
+      this.toneTelemetry = {
+        mode: 'DIGITAL',
+        markActive: true,
+        freqHz: carrierHz,
+        activeUntilMs: nowMs + totalMs + 80,
+      };
+      if (!isSidetone) {
+        this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, nowMs + totalMs + 80);
+      }
+
+      src.onended = () => {
+        if (this.activeToneBufferSrc === src) {
+          this.activeToneBufferSrc = null;
+          this.activeToneGain = null;
+          this.toneTelemetry = { mode: 'IDLE', markActive: true, freqHz: 0, activeUntilMs: 0 };
+        }
+        src.disconnect();
+        g.disconnect();
+      };
+      src.start(startT);
+    }, isSidetone);
+  }
+
+  /**
+   * Plays authentic image-derived SSTV audio (exact 910 ms 1900/1200/1100/1300 Hz VIS header +
+   * mode-specific 1200 Hz sync & 1500..2300 Hz scanlines) strictly at playbackRate = 1.0 (zero pitch shift).
    */
   public playSstvSequenceFromRgb(
     rgb: Uint8Array,
@@ -1115,51 +1380,57 @@ export class SdrAudioEngine {
     this.stopMorseSequence();
     this.scheduleTimedSequence((ctx, dest) => {
       const sampleRate = 24000;
-      const pcm = synthesizeSstvAudioPcm(rgb, width, height, sstvMode, sampleRate, 3);
+      const pcm = synthesizeSstvTxAudioPcm(rgb, width, height, sstvMode, durationMs, sampleRate);
       const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
       buffer.getChannelData(0).set(pcm);
 
       const src = ctx.createBufferSource();
       src.buffer = buffer;
-      const naturalMs = (pcm.length / sampleRate) * 1000;
-      const rate = Math.max(0.5, Math.min(2.2, naturalMs / Math.max(800, durationMs)));
-      src.playbackRate.value = rate;
+      src.playbackRate.value = 1.0; // Strictly 1.0 so VIS/sync/luminance Hz are never pitch-shifted
 
       const g = ctx.createGain();
       const now = ctx.currentTime + 0.02;
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.exponentialRampToValueAtTime(Math.max(0.02, gainLevel), now + 0.04);
+      g.gain.setValueAtTime(gainLevel, now);
 
       src.connect(g);
       g.connect(dest);
       this.activeToneBufferSrc = src;
       this.activeToneGain = g;
+
+      const actualMs = Math.round((pcm.length / sampleRate) * 1000);
+      const nowMs = Date.now() + 20;
+      this.activeSstvPlayback = {
+        startMs: nowMs,
+        endMs: nowMs + actualMs + 80,
+        loopDurationMs: actualMs,
+        loop: false,
+      };
       this.toneTelemetry = {
         mode: 'SSTV',
         markActive: true,
         freqHz: 1900,
-        activeUntilMs: Date.now() + durationMs,
+        activeUntilMs: nowMs + actualMs + 80,
       };
       if (!isSidetone) {
-        this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, Date.now() + durationMs + 80);
+        this.rxSignalActiveUntilMs = Math.max(this.rxSignalActiveUntilMs, nowMs + actualMs + 80);
       }
 
       src.onended = () => {
         if (this.activeToneBufferSrc === src) {
           this.activeToneBufferSrc = null;
           this.activeToneGain = null;
+          this.activeSstvPlayback = null;
           this.toneTelemetry = { mode: 'IDLE', markActive: true, freqHz: 0, activeUntilMs: 0 };
         }
         src.disconnect();
         g.disconnect();
       };
       src.start(now);
-      src.stop(now + durationMs / 1000 + 0.05);
     }, isSidetone);
   }
 
   /**
-   * Plays fallback SSTV calibration + chirp sequence when no pixel array is supplied.
+   * Plays fallback SSTV calibration + scanline sequence when no pixel array is supplied.
    */
   public playSstvSequence(durationMs = 2600, gainLevel = 0.16, isSidetone = false) {
     const empty = new Uint8Array(64 * 48 * 3);
@@ -1190,12 +1461,20 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Plays continuous TX sidetone when PTT/Hold/Spacebar is engaged in CW, RTTY, SSTV, or FT8 mode.
+   * Plays continuous TX sidetone when PTT/Hold/Spacebar is engaged in CW, RTTY, JTTY, SSTV, FT8, or DIGITAL (BPSK31) mode.
    */
   public startContinuousModeTxTone(
     mode: RadioMode,
     rttyConfig: Partial<RttyCodecConfig> = {},
-    callsign = 'DX'
+    callsign = 'DX',
+    options?: {
+      jttyConfig?: Partial<JttyCodecConfig>;
+      activeModuleTab?: WorkspaceModuleTab;
+      ft8AudioFreqHz?: number;
+      sstvMode?: SstvModeId;
+      qthGrid?: string;
+      onSingleTxEnded?: () => void;
+    }
   ) {
     if (mode !== 'CW' && mode !== 'RTTY' && mode !== 'SSTV' && mode !== 'FT8' && mode !== 'DIGITAL') {
       return;
@@ -1211,7 +1490,7 @@ export class SdrAudioEngine {
         osc.frequency.value = 720;
         const now = ctx.currentTime + 0.01;
         g.gain.setValueAtTime(0, now);
-        g.gain.setTargetAtTime(0.28, now, 0.006);
+        g.gain.linearRampToValueAtTime(0.28, now + 0.005);
         osc.connect(g);
         g.connect(dest);
         this.activeToneOsc = osc;
@@ -1232,48 +1511,82 @@ export class SdrAudioEngine {
     }
 
     if (mode === 'RTTY') {
+      if (options?.activeModuleTab === 'jtty') {
+        const jttyCfg = options.jttyConfig ?? {};
+        const diddle = `RYRY DE ${callsign} カナ `;
+        const segs = jttyMarkSpaceTimeline(diddle, jttyCfg);
+        let loopMs = 0;
+        for (const s of segs) loopMs += s.durationMs;
+        const playBurst = () => {
+          this.playJttySequence(diddle, 0.24, true, jttyCfg, true);
+        };
+        playBurst();
+        if (typeof window !== 'undefined' && loopMs > 200) {
+          this.continuousLoopTimer = window.setInterval(playBurst, Math.max(400, Math.round(loopMs + 40)));
+        }
+        return;
+      }
+
       const diddle = `RYRYRY DE ${callsign} `;
       const segs = rttyMarkSpaceTimeline(diddle, rttyConfig);
       let loopMs = 0;
       for (const s of segs) loopMs += s.durationMs;
       const playBurst = () => {
-        this.playRttySequence(diddle, 0.24, true, rttyConfig);
+        this.playRttySequence(diddle, 0.24, true, rttyConfig, true);
       };
       // Trigger immediately and loop cleanly while PTT stays held
       playBurst();
       if (typeof window !== 'undefined' && loopMs > 200) {
-        this.continuousLoopTimer = window.setInterval(playBurst, Math.max(400, Math.round(loopMs)));
+        this.continuousLoopTimer = window.setInterval(playBurst, Math.max(400, Math.round(loopMs + 40)));
       }
       return;
     }
 
     if (mode === 'SSTV') {
+      const sstvMode = options?.sstvMode ?? 'Robot 36';
+      const spec = SSTV_MODE_SPECS[sstvMode] ?? SSTV_MODE_SPECS['Robot 36'];
       this.scheduleTimedSequence((ctx, dest) => {
         const sampleRate = 24000;
         const pattern = generateSstvTestPattern('bars', SSTV_WIDTH, SSTV_HEIGHT);
-        const pcm = synthesizeSstvAudioPcm(pattern, SSTV_WIDTH, SSTV_HEIGHT, 'Robot 36', sampleRate, 3);
+        const pcm = synthesizeSstvTxAudioPcm(
+          pattern,
+          SSTV_WIDTH,
+          SSTV_HEIGHT,
+          sstvMode,
+          spec.txSweepMs,
+          sampleRate
+        );
         const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
         buffer.getChannelData(0).set(pcm);
 
         const src = ctx.createBufferSource();
         src.buffer = buffer;
         src.loop = true;
-        src.playbackRate.value = 1.65;
+        src.playbackRate.value = 1.0; // Exact SSTV VIS/sync/video audio Hz with zero pitch shift
 
         const g = ctx.createGain();
         const now = ctx.currentTime + 0.01;
         g.gain.setValueAtTime(0.001, now);
-        g.gain.exponentialRampToValueAtTime(0.22, now + 0.04);
+        g.gain.linearRampToValueAtTime(0.22, now + 0.02);
 
         src.connect(g);
         g.connect(dest);
         this.activeToneBufferSrc = src;
         this.activeToneGain = g;
+
+        const actualMs = Math.round((pcm.length / sampleRate) * 1000);
+        const nowMs = Date.now() + 10;
+        this.activeSstvPlayback = {
+          startMs: nowMs,
+          endMs: nowMs + 3600_000,
+          loopDurationMs: actualMs,
+          loop: true,
+        };
         this.toneTelemetry = {
           mode: 'SSTV',
           markActive: true,
           freqHz: 1900,
-          activeUntilMs: Date.now() + 3600_000,
+          activeUntilMs: nowMs + 3600_000,
         };
         src.onended = () => {
           src.disconnect();
@@ -1284,15 +1597,25 @@ export class SdrAudioEngine {
       return;
     }
 
-    // FT8 continuous 8-FSK Costas + payload tone burst while PTT is held
-    const tones = encodeFt8Tones(`CQ ${callsign} IO91`);
-    const playFt8Burst = () => {
-      this.playFt8Sequence(tones, 1250, 0.24, true);
-    };
-    playFt8Burst();
-    if (typeof window !== 'undefined') {
-      this.continuousLoopTimer = window.setInterval(playFt8Burst, tones.length * 55 + 120);
+    if (mode === 'DIGITAL') {
+      const grid = (options?.qthGrid || 'IO91').slice(0, 4).toUpperCase();
+      const text = `CQ CQ DE ${callsign} ${grid} PSE K `;
+      const loopMs = psk31DurationMs(text);
+      const playPskBurst = () => {
+        this.playPsk31Sequence(text, PSK31_CARRIER_HZ, 0.24, true, true);
+      };
+      playPskBurst();
+      if (typeof window !== 'undefined' && loopMs > 200) {
+        this.continuousLoopTimer = window.setInterval(playPskBurst, Math.max(500, loopMs + 80));
+      }
+      return;
     }
+
+    // FT8 single-frame 8-GFSK transmission (79 symbols x 160 ms = 12.64 s); stops automatically after each transmission
+    const grid = (options?.qthGrid || 'IO91').slice(0, 4).toUpperCase();
+    const audioFreqHz = options?.ft8AudioFreqHz ?? 1250;
+    const tones = encodeFt8Tones(`CQ ${callsign} ${grid}`);
+    this.playFt8Sequence(tones, audioFreqHz, 0.24, true, false, options?.onSingleTxEnded);
   }
 
   public dispose() {
@@ -1304,5 +1627,6 @@ export class SdrAudioEngine {
       void this.ctx.close();
     }
     this.ctx = null;
+    this.notifyRunningState();
   }
 }

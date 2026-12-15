@@ -4,15 +4,20 @@ import {
   BANDS,
   evaluateAllWorldRegions,
   evaluateBandCondition,
+  evaluateVoacapPath,
+  maidenheadFromLatLon,
   PROPAGATION_PRESETS,
   PropagationRating,
+  ssnFromSfi,
 } from '../radio/physics';
-import { PropagationConditions, QthLocation } from '../types/radio';
+import { BandId, PropagationConditions, QthLocation } from '../types/radio';
+import { RotaryKnob } from './RotaryKnob';
 
 interface PropagationModalProps {
   open: boolean;
   conditions: PropagationConditions;
   qth?: QthLocation;
+  txPowerW?: number;
   onChange: (next: PropagationConditions) => void;
   onRefreshHourly?: () => void;
   isRefreshingHourly?: boolean;
@@ -31,15 +36,61 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
   open,
   conditions,
   qth,
+  txPowerW = 100,
   onChange,
   onRefreshHourly,
   isRefreshingHourly = false,
   onClose,
 }) => {
-  const worldRegions = useMemo(
-    () => (open ? evaluateAllWorldRegions(conditions) : []),
-    [open, conditions]
-  );
+  const effectiveSsn = conditions.ssn ?? ssnFromSfi(conditions.sfi);
+
+  const worldRegions = useMemo(() => {
+    if (!open) return [];
+    const baseRegions = evaluateAllWorldRegions(conditions);
+    return baseRegions.map((reg) => {
+      const voacapByBand = {} as Record<
+        BandId,
+        {
+          rating: PropagationRating;
+          reliabilityPct: number;
+          mufMhz: number;
+          fotMhz: number;
+          lufMhz: number;
+          snrDb: number;
+          modeLabel: string;
+        }
+      >;
+      if (qth) {
+        const targetQth: QthLocation = {
+          lat: reg.lat,
+          lon: reg.lon,
+          grid: maidenheadFromLatLon(reg.lat, reg.lon),
+        };
+        for (const b of BANDS) {
+          const ev = evaluateVoacapPath({
+            bandId: b.id,
+            txQth: qth,
+            rxQth: targetQth,
+            powerW: txPowerW,
+            conditions,
+          });
+          voacapByBand[b.id] = {
+            rating: ev.rating,
+            reliabilityPct: ev.reliabilityPct,
+            mufMhz: ev.mufMhz,
+            fotMhz: ev.fotMhz,
+            lufMhz: ev.lufMhz,
+            snrDb: ev.snrDb,
+            modeLabel: ev.modeLabel,
+          };
+        }
+      }
+      return {
+        ...reg,
+        voacapByBand: qth ? voacapByBand : null,
+      };
+    });
+  }, [open, conditions, qth, txPowerW]);
 
   if (!open) return null;
 
@@ -47,6 +98,7 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
     onChange({
       ...conditions,
       [key]: val,
+      ...(key === 'sfi' ? { ssn: ssnFromSfi(val as number) } : {}),
       presetName: 'Custom',
     });
   };
@@ -64,10 +116,10 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
             <SunMedium className="w-5 h-5 text-sky-400 shrink-0" aria-hidden="true" />
             <div>
               <h2 id="prop-modal-title" className="font-display text-lg font-bold text-white">
-                Global Ionospheric Propagation Studio
+                VOACAP Global Ionospheric Propagation Studio
               </h2>
               <p className="text-xs text-slate-400">
-                Auto-updates all world regions hourly at :00 UTC ({conditions.sourceLabel ?? 'Hourly Feed'}
+                VOACAP ITU-R P.533 · SSN {effectiveSsn} · SFI {conditions.sfi} · K{conditions.kIndex} · A{conditions.aIndex} · Auto-updates hourly at :00 UTC ({conditions.sourceLabel ?? 'Hourly Feed'}
                 {conditions.lastUpdatedUtc ? ` · Updated ${conditions.lastUpdatedUtc}` : ''}
                 {conditions.nextUpdateUtc ? ` · Next ${conditions.nextUpdateUtc}` : ''})
               </p>
@@ -122,80 +174,89 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
           ))}
         </div>
 
-        {/* Sliders */}
+        {/* Rotary Propagation Controls */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="sdr-bezel rounded-md p-3 flex flex-col gap-3">
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <label htmlFor="sfi-slider" className="text-slate-200 font-medium">
-                  Solar Flux Index (SFI)
-                </label>
-                <span className="font-mono-tabular text-sky-400 font-semibold">{conditions.sfi}</span>
-              </div>
-              <input
-                id="sfi-slider"
-                type="range"
-                min={65}
-                max={250}
-                value={conditions.sfi}
-                onChange={(e) => updateField('sfi', Number(e.target.value))}
-                className="w-full accent-sky-400 cursor-pointer"
-              />
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Higher SFI (150+) ionizes the F2 layer and opens high bands (15m, 12m, 10m) for worldwide DX.
-              </p>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <label htmlFor="kindex-slider" className="text-slate-200 font-medium">
-                  Geomagnetic K-Index
-                </label>
-                <span className="font-mono-tabular text-amber-300 font-semibold">K{conditions.kIndex}</span>
-              </div>
-              <input
-                id="kindex-slider"
-                type="range"
-                min={0}
-                max={9}
-                value={conditions.kIndex}
-                onChange={(e) => {
-                  const k = Number(e.target.value);
-                  onChange({
-                    ...conditions,
-                    kIndex: k,
-                    aIndex: Math.round(Math.pow(2, k * 0.8) * 2),
-                    auroraActive: k >= 6 ? true : conditions.auroraActive,
-                    presetName: 'Custom',
-                  });
-                }}
-                className="w-full accent-amber-400 cursor-pointer"
-              />
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                K0–K2 is quiet and great for DX. K5+ indicates geomagnetic storms that raise static and absorb polar paths.
-              </p>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <label htmlFor="utc-slider" className="text-slate-200 font-medium">
-                  Simulated UTC Solar Time
-                </label>
-                <span className="font-mono-tabular text-sky-300 font-semibold">
-                  {String(Math.floor(conditions.utcHour)).padStart(2, '0')}:00 UTC
+          <div className="sdr-bezel rounded-md p-3 flex flex-col justify-between gap-3">
+            <div className="grid grid-cols-3 gap-2 items-start">
+              <div className="flex flex-col items-center gap-1">
+                <RotaryKnob
+                  id="sfi-slider"
+                  testId="propagation-sfi-knob"
+                  label="Solar Flux"
+                  ariaLabel="Solar Flux Index (SFI) / VOACAP SSN"
+                  min={65}
+                  max={250}
+                  step={1}
+                  defaultValue={150}
+                  value={conditions.sfi}
+                  displayValue={`SFI ${conditions.sfi}`}
+                  onChange={(next) => updateField('sfi', next)}
+                  size="md"
+                />
+                <span className="text-[10px] font-mono-tabular text-slate-400">
+                  SSN {effectiveSsn}
                 </span>
               </div>
-              <input
-                id="utc-slider"
-                type="range"
-                min={0}
-                max={23}
-                value={Math.floor(conditions.utcHour)}
-                onChange={(e) => updateField('utcHour', Number(e.target.value))}
-                className="w-full accent-sky-400 cursor-pointer"
-              />
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Rotates the sunlit F2 belt and day/night greyline terminator across all continents around the Earth.
+
+              <div className="flex flex-col items-center gap-1">
+                <RotaryKnob
+                  id="kindex-slider"
+                  testId="propagation-kindex-knob"
+                  label="K-Index"
+                  ariaLabel="Geomagnetic K-Index"
+                  min={0}
+                  max={9}
+                  step={1}
+                  defaultValue={2}
+                  value={conditions.kIndex}
+                  displayValue={`K${conditions.kIndex}`}
+                  accent="amber"
+                  onChange={(k) => {
+                    onChange({
+                      ...conditions,
+                      kIndex: k,
+                      aIndex: Math.round(Math.pow(2, k * 0.8) * 2),
+                      auroraActive: k >= 6 ? true : conditions.auroraActive,
+                      presetName: 'Custom',
+                    });
+                  }}
+                  size="md"
+                />
+                <span className="text-[10px] font-mono-tabular text-amber-300/80">
+                  A{conditions.aIndex}
+                </span>
+              </div>
+
+              <div className="flex flex-col items-center gap-1">
+                <RotaryKnob
+                  id="utc-slider"
+                  testId="propagation-utc-knob"
+                  label="UTC Hour"
+                  ariaLabel="Simulated UTC Solar Time"
+                  min={0}
+                  max={23}
+                  step={1}
+                  defaultValue={12}
+                  value={Math.floor(conditions.utcHour)}
+                  displayValue={`${String(Math.floor(conditions.utcHour)).padStart(2, '0')}:00Z`}
+                  onChange={(next) => updateField('utcHour', next)}
+                  size="md"
+                />
+                <span className="text-[10px] font-mono-tabular text-slate-400">
+                  Solar Time
+                </span>
+              </div>
+            </div>
+
+            <div className="border-t border-[#182536] pt-2 text-[11px] text-slate-400 space-y-1">
+              <p>
+                <strong className="text-slate-300">SFI / SSN:</strong> Higher flux (150+) ionizes the F2 layer and opens 15m–10m DX.
+              </p>
+              <p>
+                <strong className="text-amber-300/90">K-Index:</strong> K0–K2 is quiet for DX; K5+ causes geomagnetic storm absorption.
+              </p>
+              <p>
+                <strong className="text-sky-300/90">UTC Hour:</strong> Rotates the sunlit F2 belt and day/night greyline terminator globally.
               </p>
             </div>
           </div>
@@ -257,15 +318,17 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
           </div>
         </div>
 
-        {/* Whole-World Regional HF Matrix */}
+        {/* Whole-World Regional VOACAP HF Matrix */}
         <div>
           <div className="flex items-center justify-between mb-2">
             <h3 className="flex items-center gap-1.5 text-xs font-display font-semibold uppercase tracking-wider text-slate-200">
               <Globe2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
-              <span>Worldwide Hourly HF Propagation Matrix</span>
+              <span>
+                Worldwide Hourly VOACAP Propagation Matrix {qth ? `(from ${qth.grid} @ ${Math.round(txPowerW)}W)` : ''}
+              </span>
             </h3>
             <span className="text-[11px] font-mono-tabular text-slate-400">
-              {String(Math.floor(conditions.utcHour)).padStart(2, '0')}:00 UTC Solar Snapshot
+              {String(Math.floor(conditions.utcHour)).padStart(2, '0')}:00 UTC · SSN {effectiveSsn}
             </span>
           </div>
           <div className="overflow-x-auto rounded border border-[#1d2c3f] bg-[#070d16]">
@@ -283,30 +346,39 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {worldRegions.map((reg) => (
-                  <tr key={reg.id} className="border-b border-[#142030] last:border-b-0">
-                    <td className="px-2 py-1 text-slate-200 font-medium whitespace-nowrap">{reg.name}</td>
-                    <td className="px-1.5 py-1 text-center text-slate-300 whitespace-nowrap">
-                      {reg.solarPhase}
-                    </td>
-                    <td className="px-1.5 py-1 text-center text-sky-300 font-semibold whitespace-nowrap">
-                      {reg.localMufMhz}
-                    </td>
-                    {BANDS.map((b) => {
-                      const rating = reg.bands[b.id];
-                      const st = CELL_STYLES[rating];
-                      return (
-                        <td key={b.id} className="p-0.5 text-center">
-                          <span
-                            className={`inline-block w-full rounded border px-1 py-0.5 text-[9.5px] font-semibold ${st.badge}`}
-                          >
-                            {st.short}
-                          </span>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
+                {worldRegions.map((reg) => {
+                  const pathMuf = reg.voacapByBand ? reg.voacapByBand['20m'].mufMhz : reg.localMufMhz;
+                  return (
+                    <tr key={reg.id} className="border-b border-[#142030] last:border-b-0">
+                      <td className="px-2 py-1 text-slate-200 font-medium whitespace-nowrap">{reg.name}</td>
+                      <td className="px-1.5 py-1 text-center text-slate-300 whitespace-nowrap">
+                        {reg.solarPhase}
+                      </td>
+                      <td className="px-1.5 py-1 text-center text-sky-300 font-semibold whitespace-nowrap">
+                        {pathMuf}
+                      </td>
+                      {BANDS.map((b) => {
+                        const circuit = reg.voacapByBand?.[b.id];
+                        const rating = circuit ? circuit.rating : reg.bands[b.id];
+                        const st = CELL_STYLES[rating];
+                        return (
+                          <td key={b.id} className="p-0.5 text-center">
+                            <span
+                              title={
+                                circuit
+                                  ? `${qth?.grid ?? 'QTH'} → ${reg.name} (${b.label}): VOACAP ${circuit.reliabilityPct}% REL · MUF ${circuit.mufMhz} / FOT ${circuit.fotMhz} / LUF ${circuit.lufMhz} MHz · SNR ${circuit.snrDb} dB · ${circuit.modeLabel}`
+                                  : `${reg.name} (${b.label}): ${rating}`
+                              }
+                              className={`inline-block w-full rounded border px-1 py-0.5 text-[9.5px] font-semibold ${st.badge}`}
+                            >
+                              {circuit ? `${circuit.reliabilityPct}%` : st.short}
+                            </span>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

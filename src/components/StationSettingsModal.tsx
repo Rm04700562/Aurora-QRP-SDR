@@ -1,7 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { LocateFixed, Settings, X } from 'lucide-react';
-import { maidenheadFromLatLon } from '../radio/physics';
-import { QthLocation } from '../types/radio';
+import { Gauge, LocateFixed, RotateCcw, Settings, X } from 'lucide-react';
+import {
+  clampSMeterDbPerStep,
+  dbmToNormalizedMeter,
+  dbmToSMeterText,
+  DEFAULT_S_METER_DB_PER_STEP,
+  getSMeterS1ThresholdDbm,
+  maidenheadFromLatLon,
+  MAX_S_METER_DB_PER_STEP,
+  MIN_S_METER_DB_PER_STEP,
+  S_METER_S9_REF_DBM,
+} from '../radio/physics';
+import { BandId, QthLocation } from '../types/radio';
+import { RotaryKnob } from './RotaryKnob';
+
+const S_METER_CALIBRATION_PRESETS: Array<{ label: string; dbPerStep: number; hint: string }> = [
+  { label: '3 dB (Sensitive)', dbPerStep: 3, hint: 'Lively deflection; suppresses low QRN' },
+  { label: '6 dB (IARU Std)', dbPerStep: 6, hint: 'Standard IARU Region 1 calibration' },
+  { label: '9 dB (Wide)', dbPerStep: 9, hint: 'Broad dynamic range for weak DX' },
+];
 
 const QTH_PRESETS: Array<{ label: string; qth: QthLocation }> = [
   { label: 'Cape Town, South Africa (JF96)', qth: { lat: -33.9249, lon: 18.4241, grid: 'JF96' } },
@@ -20,7 +37,16 @@ interface StationSettingsModalProps {
   qth: QthLocation;
   txPowerW: number;
   compressionPct: number;
-  onSave: (next: { callsign: string; qth: QthLocation; txPowerW: number; compressionPct: number }) => void;
+  sMeterDbPerStep: number;
+  currentNoiseFloorDbm: number;
+  activeBand: BandId;
+  onSave: (next: {
+    callsign: string;
+    qth: QthLocation;
+    txPowerW: number;
+    compressionPct: number;
+    sMeterDbPerStep: number;
+  }) => void;
   onOpenCallsignRegistry?: () => void;
   onClose: () => void;
 }
@@ -32,6 +58,9 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
   qth,
   txPowerW,
   compressionPct,
+  sMeterDbPerStep,
+  currentNoiseFloorDbm,
+  activeBand,
   onSave,
   onOpenCallsignRegistry,
   onClose,
@@ -42,6 +71,9 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
   const [draftGrid, setDraftGrid] = useState(qth.grid);
   const [draftPower, setDraftPower] = useState(txPowerW);
   const [draftComp, setDraftComp] = useState(compressionPct);
+  const [draftSMeterDbPerStep, setDraftSMeterDbPerStep] = useState(() =>
+    clampSMeterDbPerStep(sMeterDbPerStep)
+  );
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
   const [locating, setLocating] = useState(false);
 
@@ -53,8 +85,9 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
     setDraftGrid(qth.grid);
     setDraftPower(txPowerW);
     setDraftComp(compressionPct);
+    setDraftSMeterDbPerStep(clampSMeterDbPerStep(sMeterDbPerStep));
     setGpsStatus(null);
-  }, [open, callsign, qth.lat, qth.lon, qth.grid, txPowerW, compressionPct]);
+  }, [open, callsign, qth.lat, qth.lon, qth.grid, txPowerW, compressionPct, sMeterDbPerStep]);
 
   if (!open) return null;
 
@@ -95,9 +128,14 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
       qth: { lat, lon, grid },
       txPowerW: draftPower,
       compressionPct: draftComp,
+      sMeterDbPerStep: clampSMeterDbPerStep(draftSMeterDbPerStep),
     });
     onClose();
   };
+
+  const previewNoiseReading = dbmToSMeterText(currentNoiseFloorDbm, draftSMeterDbPerStep);
+  const previewNoiseNorm = dbmToNormalizedMeter(currentNoiseFloorDbm, draftSMeterDbPerStep);
+  const previewS1Dbm = getSMeterS1ThresholdDbm(draftSMeterDbPerStep);
 
   return (
     <div
@@ -247,45 +285,158 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <label htmlFor="tx-power-slider" className="text-slate-300">
-                RF TX Power (max 100W)
-              </label>
-              <span className="font-mono-tabular text-sky-400">{draftPower.toFixed(1)} W</span>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="rounded-md border border-[#1d2c3f] bg-[#070d16] p-2.5 flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <span className="text-xs font-medium text-slate-200">RF TX Power</span>
+              <span className="text-[11px] text-slate-400">Exciter drive (1–100 W)</span>
             </div>
-            <input
+            <RotaryKnob
               id="tx-power-slider"
-              type="range"
+              testId="settings-tx-power-knob"
+              label=""
+              ariaLabel="RF TX Power (max 100W)"
               min={1}
               max={100}
               step={1}
+              defaultValue={15}
               value={draftPower}
-              onChange={(e) => setDraftPower(Number(e.target.value))}
-              className="w-full accent-sky-400 cursor-pointer"
+              displayValue={`${draftPower.toFixed(1)} W`}
+              onChange={(next) => setDraftPower(next)}
+              size="sm"
             />
           </div>
 
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <label htmlFor="comp-slider" className="text-slate-300">
-                Mic Compression
-              </label>
-              <span className="font-mono-tabular text-sky-400">{draftComp}%</span>
+          <div className="rounded-md border border-[#1d2c3f] bg-[#070d16] p-2.5 flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <span className="text-xs font-medium text-slate-200">Mic Compression</span>
+              <span className="text-[11px] text-slate-400">Speech processor (0–100%)</span>
             </div>
-            <input
+            <RotaryKnob
               id="comp-slider"
-              type="range"
+              testId="settings-comp-knob"
+              label=""
+              ariaLabel="Mic Compression"
               min={0}
               max={100}
               step={5}
+              defaultValue={35}
               value={draftComp}
-              onChange={(e) => setDraftComp(Number(e.target.value))}
-              className="w-full accent-sky-400 cursor-pointer"
+              displayValue={`${draftComp}%`}
+              onChange={(next) => setDraftComp(next)}
+              size="sm"
             />
           </div>
         </div>
+
+        {/* Calibrate S-Meter */}
+        <section
+          aria-labelledby="smeter-calibration-heading"
+          className="rounded-md border border-[#1d2c3f] bg-[#070d16] p-3 flex flex-col gap-2.5"
+          data-testid="smeter-calibration-section"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Gauge className="w-4 h-4 text-sky-400" aria-hidden="true" />
+              <h3
+                id="smeter-calibration-heading"
+                className="font-display text-xs font-bold uppercase tracking-wider text-slate-100"
+              >
+                Calibrate S-Meter
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              <span
+                className="font-mono-tabular text-xs font-semibold text-sky-400"
+                data-testid="smeter-calibration-value"
+              >
+                {draftSMeterDbPerStep.toFixed(1)} dB / S-unit
+              </span>
+              <button
+                type="button"
+                onClick={() => setDraftSMeterDbPerStep(DEFAULT_S_METER_DB_PER_STEP)}
+                disabled={draftSMeterDbPerStep === DEFAULT_S_METER_DB_PER_STEP}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0b121c] hover:border-sky-400 text-[10px] text-slate-300 cursor-pointer disabled:opacity-45 disabled:cursor-default"
+                title="Reset S-Meter calibration to IARU standard (6.0 dB / S-unit)"
+              >
+                <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Reset</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-1 min-w-0">
+              <span className="text-[11px] font-medium text-slate-300">Sensitivity (dB / step)</span>
+              <span className="font-mono-tabular text-[10.5px] text-slate-400">
+                S1: {previewS1Dbm.toFixed(0)} dBm · S9: {S_METER_S9_REF_DBM} dBm
+              </span>
+              <span className="text-[10px] text-slate-500">
+                Drag, scroll wheel, or double-click knob to reset to 6.0 dB.
+              </span>
+            </div>
+            <RotaryKnob
+              id="smeter-calibration-slider"
+              testId="smeter-calibration-knob"
+              label=""
+              ariaLabel="S-Meter Sensitivity (dB per S-unit)"
+              min={MIN_S_METER_DB_PER_STEP}
+              max={MAX_S_METER_DB_PER_STEP}
+              step={0.5}
+              defaultValue={DEFAULT_S_METER_DB_PER_STEP}
+              value={draftSMeterDbPerStep}
+              displayValue={`${draftSMeterDbPerStep.toFixed(1)} dB`}
+              onChange={(next) => setDraftSMeterDbPerStep(clampSMeterDbPerStep(next))}
+              size="sm"
+            />
+          </div>
+
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="S-Meter Calibration Presets">
+            {S_METER_CALIBRATION_PRESETS.map((preset) => {
+              const active = Math.abs(draftSMeterDbPerStep - preset.dbPerStep) < 0.05;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setDraftSMeterDbPerStep(preset.dbPerStep)}
+                  title={preset.hint}
+                  aria-pressed={active}
+                  className={`px-2 py-1 rounded border text-[11px] font-mono-tabular cursor-pointer transition-colors ${
+                    active
+                      ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                      : 'border-[#23344a] bg-[#0b121c] hover:border-sky-400 text-slate-300'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="rounded border border-sky-300/35 bg-[#0a1c2e] shadow-[inset_0_0_12px_rgba(125,211,252,0.16)] px-2.5 py-2 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+              <span className="text-sky-100/80">
+                {activeBand} Local Noise ({currentNoiseFloorDbm.toFixed(1)} dBm)
+              </span>
+              <span className="text-sky-200 font-semibold" data-testid="smeter-calibration-preview">
+                Reads {previewNoiseReading}
+              </span>
+            </div>
+            <div className="h-2 w-full rounded bg-[#bae6fd]/20 overflow-hidden border border-sky-300/45 shadow-[inset_0_0_6px_rgba(125,211,252,0.28)]">
+              <div
+                className="h-full bg-gradient-to-r from-sky-300 via-sky-200 to-amber-300 transition-all duration-150"
+                style={{ width: `${Math.max(4, Math.min(100, Math.round(previewNoiseNorm * 100)))}%` }}
+              />
+            </div>
+            <div className="flex justify-between text-[9.5px] font-mono-tabular text-slate-500">
+              <span>S1</span>
+              <span>S5</span>
+              <span>S9</span>
+              <span>+20</span>
+              <span>+60</span>
+            </div>
+          </div>
+        </section>
 
         <div className="flex justify-end gap-2 pt-2 border-t border-[#1d2c3f]">
           <button

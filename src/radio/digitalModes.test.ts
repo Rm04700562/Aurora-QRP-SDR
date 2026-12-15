@@ -15,12 +15,17 @@ import {
   encodeBaudotChars,
   encodeFt8Tones,
   encodeJttyChars,
+  encodePsk31VaricodeBits,
   encodeRgbToBase64,
   findNearestRttySignalOffsetHz,
   formatFt8Cq,
   formatFt8Reply,
   formatFt8SnrReport,
   formatHrCallsign,
+  FT8_SYMBOL_COUNT,
+  FT8_SYMBOL_MS,
+  FT8_TONE_SPACING_HZ,
+  FT8_TX_DURATION_MS,
   generateSstvTestPattern,
   getHrCountrySpec,
   getJttyMarkSpaceFreqs,
@@ -33,6 +38,9 @@ import {
   jttyMarkSpaceTimeline,
   luminanceToSstvFreqHz,
   parseFt8Message,
+  PSK31_BAUD,
+  PSK31_CARRIER_HZ,
+  psk31DurationMs,
   resolveFt8ReportTarget,
   romajiToKatakana,
   rttyDurationMs,
@@ -40,12 +48,16 @@ import {
   sanitizeFt8DraftInput,
   sanitizeJttyText,
   SSTV_HEIGHT,
+  SSTV_MODE_SPECS,
   SSTV_WIDTH,
   sstvFreqHzToLuminance,
   stepRttyFineOffset,
+  synthesizeFt8AudioPcm,
   synthesizeJttyAudioPcm,
+  synthesizePsk31AudioPcm,
   synthesizeRttyAudioPcm,
   synthesizeSstvAudioPcm,
+  synthesizeSstvTxAudioPcm,
 } from './digitalModes';
 
 test('HR callsign generator maps UK to 26HR prefix starting at 001 and validates licensed ham calls', () => {
@@ -525,6 +537,150 @@ test('pruneExpiredClusterSpots retains fresh spots and removes live spots after 
     ['s-fresh', 's-edge']
   );
 });
+
+function measurePcmFreqHz(samples: Float32Array, start: number, len: number, sampleRate: number): number {
+  let num = 0;
+  let den = 0;
+  const from = Math.max(1, start);
+  const to = Math.min(samples.length - 1, start + len);
+  for (let n = from; n < to; n++) {
+    const x = samples[n];
+    num += (samples[n + 1] + samples[n - 1]) * x;
+    den += 2 * x * x;
+  }
+  const cosW = Math.max(-1, Math.min(1, num / Math.max(1e-9, den)));
+  return (Math.acos(cosW) / (2 * Math.PI)) * sampleRate;
+}
+
+test('FT8 8-GFSK synthesizer produces exact 12.64 s cadence and 6.25 Hz spaced Costas tones', () => {
+  assert.equal(FT8_SYMBOL_COUNT, 79);
+  assert.equal(FT8_SYMBOL_MS, 160);
+  assert.equal(FT8_TONE_SPACING_HZ, 6.25);
+  assert.equal(FT8_TX_DURATION_MS, 12640);
+
+  const sampleRate = 24000;
+  const baseHz = 1500;
+  const tones = encodeFt8Tones('CQ ZS1ROM JF96');
+  const pcm = synthesizeFt8AudioPcm(tones, baseHz, sampleRate);
+  assert.equal(pcm.length, Math.round((FT8_TX_DURATION_MS / 1000) * sampleRate));
+
+  const symSamples = Math.round((FT8_SYMBOL_MS / 1000) * sampleRate);
+  const expectedCostas = [3, 1, 4, 0, 6, 5, 2];
+  for (let i = 0; i < expectedCostas.length; i++) {
+    // Measure middle 50% of each 160 ms symbol (away from GFSK transition edges)
+    const start = i * symSamples + Math.round(symSamples * 0.25);
+    const measured = measurePcmFreqHz(pcm, start, Math.round(symSamples * 0.5), sampleRate);
+    const expected = baseHz + expectedCostas[i] * FT8_TONE_SPACING_HZ;
+    assert.ok(
+      Math.abs(measured - expected) < 0.8,
+      `Costas symbol ${i}: expected ${expected} Hz, got ${measured.toFixed(2)} Hz`
+    );
+  }
+});
+
+test('SSTV TX synthesizer produces exact-pitch 910 ms VIS headers and 1200/1500-2300 Hz scanlines across all 4 modes', () => {
+  const sampleRate = 24000;
+  const ms = (v: number) => Math.round((v / 1000) * sampleRate);
+  const modes = ['Robot 36', 'Martin M1', 'Scottie S1', 'PD 50'] as const;
+
+  // Solid mid-gray test frame (RGB = 128 -> Y ~ 126 -> ~1900 Hz)
+  const w = 64;
+  const h = 48;
+  const gray = new Uint8Array(w * h * 3).fill(128);
+
+  for (const sstvMode of modes) {
+    const spec = SSTV_MODE_SPECS[sstvMode];
+    const pcm = synthesizeSstvTxAudioPcm(gray, w, h, sstvMode, spec.txSweepMs, sampleRate);
+
+    // 1. Leader 1 (300 ms @ 1900 Hz)
+    const leader1Hz = measurePcmFreqHz(pcm, ms(40), ms(200), sampleRate);
+    assert.ok(Math.abs(leader1Hz - 1900) < 4, `${sstvMode} leader 1 expected 1900 Hz, got ${leader1Hz}`);
+
+    // 2. Break (10 ms @ 1200 Hz, at 300..310 ms)
+    const breakHz = measurePcmFreqHz(pcm, ms(302), ms(6), sampleRate);
+    assert.ok(Math.abs(breakHz - 1200) < 8, `${sstvMode} break expected 1200 Hz, got ${breakHz}`);
+
+    // 3. Leader 2 (300 ms @ 1900 Hz, at 310..610 ms)
+    const leader2Hz = measurePcmFreqHz(pcm, ms(360), ms(200), sampleRate);
+    assert.ok(Math.abs(leader2Hz - 1900) < 4, `${sstvMode} leader 2 expected 1900 Hz, got ${leader2Hz}`);
+
+    // 4. VIS start bit (30 ms @ 1200 Hz, at 610..640 ms)
+    const visStartHz = measurePcmFreqHz(pcm, ms(615), ms(20), sampleRate);
+    assert.ok(Math.abs(visStartHz - 1200) < 6, `${sstvMode} VIS start expected 1200 Hz, got ${visStartHz}`);
+
+    // 5. 7 LSB-first VIS code bits (1100 Hz = 1, 1300 Hz = 0)
+    let parity = 0;
+    for (let b = 0; b < 7; b++) {
+      const bit = (spec.visCode >> b) & 1;
+      parity ^= bit;
+      const expectedBitHz = bit === 1 ? 1100 : 1300;
+      const bitStartMs = 640 + b * 30 + 5;
+      const gotHz = measurePcmFreqHz(pcm, ms(bitStartMs), ms(20), sampleRate);
+      assert.ok(
+        Math.abs(gotHz - expectedBitHz) < 6,
+        `${sstvMode} VIS bit ${b} expected ${expectedBitHz} Hz, got ${gotHz}`
+      );
+    }
+
+    // 6. VIS even parity bit (850..880 ms) & stop bit (880..910 ms @ 1200 Hz)
+    const parityHz = measurePcmFreqHz(pcm, ms(855), ms(20), sampleRate);
+    assert.ok(Math.abs(parityHz - (parity === 1 ? 1100 : 1300)) < 6);
+    const stopHz = measurePcmFreqHz(pcm, ms(885), ms(20), sampleRate);
+    assert.ok(Math.abs(stopHz - 1200) < 6);
+
+    // 7. First scanline sync pulse (at 910 ms, 1200 Hz for all 4 modes)
+    const firstSyncHz = measurePcmFreqHz(pcm, ms(911), ms(3), sampleRate);
+    assert.ok(Math.abs(firstSyncHz - 1200) < 12, `${sstvMode} first sync expected 1200 Hz, got ${firstSyncHz}`);
+  }
+});
+
+test('DIGITAL mode BPSK31 Varicode encoder and raised-cosine phase-reversal modulator use exact 1000 Hz / 31.25 baud tones', () => {
+  assert.equal(PSK31_CARRIER_HZ, 1000);
+  assert.equal(PSK31_BAUD, 31.25);
+
+  assert.deepEqual(getTxToneProfile('DIGITAL'), {
+    hasTone: true,
+    modeLabel: 'DIGITAL',
+    baseFreqHz: 1000,
+    secondaryFreqHz: 1031.25,
+  });
+  assert.deepEqual(getTxToneProfile('JTTY', {}, 1250, { markHz: 1275, shiftHz: 170 }), {
+    hasTone: true,
+    modeLabel: 'JTTY',
+    baseFreqHz: 1275,
+    secondaryFreqHz: 1445,
+  });
+
+  // Varicode bit stream starts with idle 0 preamble and uses '00' delimiters
+  const bits = encodePsk31VaricodeBits('e', 8, 8);
+  // 8 preamble 0s + 'e' ('11') + '00' delimiter + 8 postamble 0s = 20 bits
+  assert.deepEqual(bits, [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(psk31DurationMs('e', 8, 8), 640); // 20 bits * 32 ms = 640 ms
+
+  const sampleRate = 24000;
+  const spb = Math.round(sampleRate / PSK31_BAUD); // 768 samples per bit
+  const pcm = synthesizePsk31AudioPcm('e', 1000, sampleRate, 8, 8);
+  assert.equal(pcm.length, bits.length * spb);
+
+  // Bit 8 is '1' (steady carrier at exact 1000 Hz with full amplitude)
+  const bit8Start = 8 * spb;
+  const steadyFreq = measurePcmFreqHz(pcm, bit8Start + 64, spb - 128, sampleRate);
+  assert.ok(Math.abs(steadyFreq - 1000) < 2, `Expected 1000 Hz PSK31 carrier, got ${steadyFreq}`);
+  let steadyMidPeak = 0;
+  for (let i = bit8Start + spb / 2 - 20; i < bit8Start + spb / 2 + 20; i++) {
+    steadyMidPeak = Math.max(steadyMidPeak, Math.abs(pcm[i]));
+  }
+  assert.ok(steadyMidPeak > 0.65, `Expected full carrier amplitude on bit 1, got ${steadyMidPeak}`);
+
+  // Bit 10 is '0' (180-deg raised-cosine phase reversal: amplitude passes cleanly through 0 at midpoint)
+  const bit10Start = 10 * spb;
+  let zeroMidPeak = 0;
+  for (let i = bit10Start + spb / 2 - 6; i < bit10Start + spb / 2 + 6; i++) {
+    zeroMidPeak = Math.max(zeroMidPeak, Math.abs(pcm[i]));
+  }
+  assert.ok(zeroMidPeak < 0.04, `Expected near-zero envelope at bit 0 phase-reversal midpoint, got ${zeroMidPeak}`);
+});
+
 
 
 

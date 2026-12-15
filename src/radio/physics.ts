@@ -255,6 +255,21 @@ export const ANTENNAS: AntennaSpec[] = [
     description: 'Fixed omnidirectional low-takeoff DX antenna (non-rotatable) with radial ground plane.',
   },
   {
+    id: 'idcVertical',
+    name: '10m-160m IDC Vertical',
+    shortName: 'IDC Vert',
+    isDirectional: false,
+    isRotatable: false,
+    forwardGainDbi: 3.3,
+    frontToBackDb: 0,
+    beamwidthDeg: 360,
+    resonantBands: ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'],
+    noiseRejectionDb: -1.4,
+    bandwidthPct: 0.12,
+    takeoffProfile: 'low-angle',
+    description: 'Full-HF 10m-160m Inverted Discone (IDC) vertical (non-rotatable): broadband ~3.3 dBi omnidirectional low-angle DX radiator over a ground-plane disk with flat multi-octave SWR across 1.8-29.7 MHz.',
+  },
+  {
     id: 'efhw',
     name: 'End-Fed Half Wave (Fixed Wire)',
     shortName: 'EFHW',
@@ -349,6 +364,29 @@ export function getEffectiveAntennaBandPerformance(
       frontToBackDb: 13,
       beamwidthDeg: 68,
       noiseRejectionDb: 3.1,
+    };
+  }
+  if (antennaId === 'idcVertical') {
+    // 165 ft Inverted Discone (IDC) vertical: ~3.3 dBi nominal mid/upper-HF omni gain,
+    // slight upper-band horizon sharpening on 15m-10m, and realistic taper near 80m/160m lower cone cutoff.
+    const bandGainMap: Record<BandId, number> = {
+      '10m': 3.6,
+      '12m': 3.5,
+      '15m': 3.5,
+      '17m': 3.3,
+      '20m': 3.3,
+      '30m': 3.0,
+      '40m': 3.0,
+      '60m': 2.4,
+      '80m': 2.4,
+      '160m': 1.6,
+    };
+    const lowBandNoisePenalty = bandId === '160m' || bandId === '80m' ? -1.9 : bandId === '60m' || bandId === '40m' ? -1.5 : -1.2;
+    return {
+      forwardGainDbi: bandGainMap[bandId],
+      frontToBackDb: 0,
+      beamwidthDeg: 360,
+      noiseRejectionDb: lowBandNoisePenalty,
     };
   }
   return {
@@ -482,6 +520,14 @@ export function computeAntennaTakeoffBonusDb(
     return 0.6;
   }
 
+  if (ant.id === 'idcVertical') {
+    // Inverted Discone vertical launches low-angle DX energy across 160m-10m with an overhead NVIS null.
+    // On 12m/10m upper minor lobes lift slightly compared to mid-HF sweet spot.
+    if (isLongDx) return band.centerMhz >= 24 ? 2.1 : 2.6;
+    if (isShortHop && band.centerMhz <= 10.5) return -2.6;
+    return 0.3;
+  }
+
   if (ant.takeoffProfile === 'low-angle') {
     if (isLongDx) return 2.2;
     if (isShortHop && band.centerMhz <= 10.5) return -2.5; // Low-angle vertical struggles on NVIS 40/80m
@@ -586,8 +632,23 @@ export function computeSwr(
     detunePenalty *= 0.15;
   }
 
-  const resonantBase =
+  // Inverted Discone (IDC) geometry maintains flat multi-octave impedance across 160m-10m
+  if (antennaId === 'idcVertical' && isResonant) {
+    detunePenalty *= 0.22;
+  }
+
+  let resonantBase =
     antennaId === 'quad5' ? (bandId === '40m' ? 1.24 : 1.12) : ant.id.startsWith('dx') ? 1.10 : 1.18;
+  if (antennaId === 'idcVertical') {
+    resonantBase =
+      bandId === '160m'
+        ? 1.48
+        : bandId === '80m' || bandId === '60m'
+        ? 1.32
+        : bandId === '10m'
+        ? 1.26
+        : 1.19;
+  }
   const baseSwr = isResonant ? resonantBase + detunePenalty : 3.9 + detunePenalty * 0.6;
 
   let mismatchPenalty = 0;
@@ -851,12 +912,170 @@ export function getLeftBandButtonClass(active: boolean): string {
 }
 
 /**
- * Generates an hourly propagation snapshot synchronized to the current UTC hour,
- * optionally blending live NOAA SWPC solar flux & planetary K-index measurements.
+ * Official ITU-R P.371 / VOACAP linear approximation converting 10.7 cm Solar Flux (SFI)
+ * to effective Smoothed Sunspot Number (SSN / R12).
+ */
+export function ssnFromSfi(sfi: number): number {
+  const clamped = Math.max(63.7, Math.min(300, Number.isFinite(sfi) ? sfi : 120));
+  return Math.round(Math.max(0, Math.min(260, (clamped - 63.7) / 0.728)));
+}
+
+/**
+ * Checks whether a propagation snapshot belongs to a previous UTC hour
+ * (or is older than 60 minutes) and must be refreshed.
+ */
+export function isPropagationSnapshotStale(
+  conditions: PropagationConditions | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!conditions || typeof conditions.timestampMs !== 'number' || !Number.isFinite(conditions.timestampMs)) {
+    return true;
+  }
+  const snapHourBucket = Math.floor(conditions.timestampMs / 3_600_000);
+  const currentHourBucket = Math.floor(nowMs / 3_600_000);
+  return snapHourBucket !== currentHourBucket || nowMs - conditions.timestampMs >= 3_600_000;
+}
+
+export interface ParsedNoaaSwpcData {
+  sfi?: number;
+  ssn?: number;
+  kIndex?: number;
+  aIndex?: number;
+  observedAtUtc?: string;
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw !== 'string' || !raw.trim()) return -Infinity;
+  const trimmed = raw.trim();
+  const normalized = /^\d{4}-\d{2}$/.test(trimmed)
+    ? `${trimmed}-01T00:00:00Z`
+    : trimmed.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(trimmed)
+    ? trimmed
+    : `${trimmed.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : -Infinity;
+}
+
+/**
+ * Parses NOAA SWPC JSON feeds reliably regardless of sort direction
+ * (f107_cm_flux.json is newest-first descending, planetary-k-index.json is oldest-first ascending).
+ */
+export function parseNoaaSwpcFeeds(feeds: {
+  fluxData?: unknown;
+  kpData?: unknown;
+  solarCycleData?: unknown;
+}): ParsedNoaaSwpcData {
+  const out: ParsedNoaaSwpcData = {};
+  let latestObsMs = -Infinity;
+
+  // 1. 10.7 cm Solar Flux (F10.7 / SFI) — pick highest timestamp entry
+  if (Array.isArray(feeds.fluxData) && feeds.fluxData.length > 0) {
+    let bestTs = -Infinity;
+    let bestFlux: number | undefined;
+    for (const row of feeds.fluxData) {
+      if (!row || typeof row !== 'object') continue;
+      const rec = row as { flux?: number | string; time_tag?: string };
+      const parsedFlux = Number(rec.flux);
+      if (!Number.isFinite(parsedFlux) || parsedFlux < 60 || parsedFlux > 350) continue;
+      const ts = parseTimestampMs(rec.time_tag);
+      if (bestFlux === undefined || ts > bestTs) {
+        bestTs = ts;
+        bestFlux = parsedFlux;
+      }
+    }
+    if (bestFlux !== undefined) {
+      out.sfi = Math.round(bestFlux);
+      if (bestTs > latestObsMs) latestObsMs = bestTs;
+    }
+  }
+
+  // 2. Planetary K-index & Running A-index — supports both object rows and legacy array rows
+  if (Array.isArray(feeds.kpData) && feeds.kpData.length > 0) {
+    let bestTs = -Infinity;
+    let bestKp: number | undefined;
+    let bestA: number | undefined;
+    for (const row of feeds.kpData) {
+      if (Array.isArray(row)) {
+        const parsedKp = Number(row[1]);
+        const parsedA = Number(row[2]);
+        if (!Number.isFinite(parsedKp) || parsedKp < 0 || parsedKp > 9) continue;
+        const ts = parseTimestampMs(row[0]);
+        if (bestKp === undefined || ts >= bestTs) {
+          bestTs = ts;
+          bestKp = parsedKp;
+          if (Number.isFinite(parsedA) && parsedA >= 0) bestA = parsedA;
+        }
+      } else if (row && typeof row === 'object') {
+        const obj = row as {
+          time_tag?: string;
+          Kp?: number | string;
+          kp?: number | string;
+          a_running?: number | string;
+        };
+        const parsedKp = Number(obj.Kp ?? obj.kp);
+        const parsedA = Number(obj.a_running);
+        if (!Number.isFinite(parsedKp) || parsedKp < 0 || parsedKp > 9) continue;
+        const ts = parseTimestampMs(obj.time_tag);
+        if (bestKp === undefined || ts >= bestTs) {
+          bestTs = ts;
+          bestKp = parsedKp;
+          if (Number.isFinite(parsedA) && parsedA >= 0) bestA = parsedA;
+        }
+      }
+    }
+    if (bestKp !== undefined) {
+      out.kIndex = Math.round(bestKp);
+      if (bestA !== undefined) out.aIndex = Math.round(bestA);
+      if (bestTs > latestObsMs) latestObsMs = bestTs;
+    }
+  }
+
+  // 3. Observed Solar Cycle Indices (NOAA SSN for VOACAP R12)
+  if (Array.isArray(feeds.solarCycleData) && feeds.solarCycleData.length > 0) {
+    let bestTs = -Infinity;
+    let bestSsn: number | undefined;
+    for (const row of feeds.solarCycleData) {
+      if (!row || typeof row !== 'object') continue;
+      const rec = row as {
+        'time-tag'?: string;
+        time_tag?: string;
+        smoothed_ssn?: number | string;
+        observed_swpc_ssn?: number | string;
+        ssn?: number | string;
+      };
+      const candidates = [rec.smoothed_ssn, rec.observed_swpc_ssn, rec.ssn]
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v) && v >= 0 && v <= 300);
+      if (candidates.length === 0) continue;
+      const ts = parseTimestampMs(rec['time-tag'] ?? rec.time_tag);
+      if (bestSsn === undefined || ts >= bestTs) {
+        bestTs = ts;
+        bestSsn = candidates[0];
+      }
+    }
+    if (bestSsn !== undefined) {
+      out.ssn = Math.round(bestSsn);
+    }
+  }
+
+  if (out.ssn === undefined && out.sfi !== undefined) {
+    out.ssn = ssnFromSfi(out.sfi);
+  }
+
+  if (Number.isFinite(latestObsMs) && latestObsMs > 0) {
+    out.observedAtUtc = `${new Date(latestObsMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  }
+
+  return out;
+}
+
+/**
+ * Generates an hourly VOACAP propagation snapshot synchronized to the current UTC hour,
+ * blending live NOAA SWPC solar flux (F10.7), SSN (R12), & planetary K-index measurements.
  */
 export function computeHourlyPropagationSnapshot(
   nowMs = Date.now(),
-  liveSwpc?: { sfi?: number; kIndex?: number; aIndex?: number }
+  liveSwpc?: { sfi?: number; ssn?: number; kIndex?: number; aIndex?: number; observedAtUtc?: string }
 ): PropagationConditions {
   const d = new Date(nowMs);
   const utcHour = d.getUTCHours() + d.getUTCMinutes() / 60;
@@ -866,10 +1085,16 @@ export function computeHourlyPropagationSnapshot(
 
   const hasLiveSfi = typeof liveSwpc?.sfi === 'number' && Number.isFinite(liveSwpc.sfi);
   const hasLiveK = typeof liveSwpc?.kIndex === 'number' && Number.isFinite(liveSwpc.kIndex);
+  const hasLiveSsn = typeof liveSwpc?.ssn === 'number' && Number.isFinite(liveSwpc.ssn);
 
   const sfi = Math.round(
     Math.max(65, Math.min(250, hasLiveSfi ? (liveSwpc!.sfi as number) : sfiWave))
   );
+  // Blend live daily SFI-derived SSN with observed monthly SSN so VOACAP reflects hourly solar activity
+  const ssnFromDailySfi = ssnFromSfi(sfi);
+  const ssn = hasLiveSsn
+    ? Math.round(Math.max(0, Math.min(260, (liveSwpc!.ssn as number) * 0.65 + ssnFromDailySfi * 0.35)))
+    : ssnFromDailySfi;
   const kIndex = Math.round(
     Math.max(0, Math.min(9, hasLiveK ? (liveSwpc!.kIndex as number) : kWave))
   );
@@ -881,6 +1106,7 @@ export function computeHourlyPropagationSnapshot(
   const stamp = `${d.toISOString().slice(0, 13)}:00 UTC`.replace('T', ' ');
   return {
     sfi,
+    ssn,
     kIndex,
     aIndex,
     auroraActive: kIndex >= 5,
@@ -890,6 +1116,7 @@ export function computeHourlyPropagationSnapshot(
     presetName: hasLiveSfi || hasLiveK ? 'NOAA Hourly Live' : 'Hourly Solar Live',
     lastUpdatedUtc: stamp,
     nextUpdateUtc: getNextTopOfHourUtcLabel(nowMs),
+    observedAtUtc: liveSwpc?.observedAtUtc,
     sourceLabel: hasLiveSfi || hasLiveK ? 'NOAA SWPC Hourly' : 'Hourly Solar Model',
     timestampMs: nowMs,
   };
@@ -1034,38 +1261,66 @@ export function computePropagationPathLossDb(
 ): { pathLossDb: number; auroraFlutter: number } {
   const band = getBandSpec(bandId);
   const safeDist = Math.max(25, distanceKm);
-  const midLat = (txQth.lat + rxQth.lat) / 2;
-  const midLatAbs = Math.abs(midLat);
-  const midLon = (txQth.lon + rxQth.lon) / 2;
-  const muf = computeMufMhz(conditions, midLatAbs, midLon);
+  const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3200)));
 
-  const fspl = 32.45 + 20 * Math.log10(band.centerMhz) + 20 * Math.log10(safeDist);
-  let loss = fspl * 0.72;
+  // Evaluate along true spherical great-circle control points (fixes antimeridian / trans-Pacific wrap)
+  let bottleneckMuf = 99;
+  let sumSunlitCos = 0;
+  let maxAbsLat = Math.max(Math.abs(txQth.lat), Math.abs(rxQth.lat));
+  let crossesTerminator = false;
 
-  if (band.centerMhz > muf) {
-    const excessMhz = band.centerMhz - muf;
-    const esRelief = conditions.sporadicE && safeDist >= 500 && safeDist <= 2400 ? 18 : 0;
-    loss += Math.max(0, excessMhz * 5.5 - esRelief);
+  const ssn = typeof conditions.ssn === 'number' && Number.isFinite(conditions.ssn)
+    ? conditions.ssn
+    : ssnFromSfi(conditions.sfi);
+
+  for (let h = 0; h < hops; h++) {
+    const pt = interpolateGreatCirclePoint(txQth, rxQth, (h + 0.5) / hops);
+    const solarCos = computeSolarZenithCos(pt.lat, pt.lon, conditions.utcHour, conditions.timestampMs);
+    const absLat = Math.abs(pt.lat);
+    maxAbsLat = Math.max(maxAbsLat, absLat);
+    if (solarCos > 0) sumSunlitCos += solarCos;
+    if (Math.abs(solarCos) <= 0.24) crossesTerminator = true;
+
+    const hopMuf = computeVoacapControlPointMuf(absLat, solarCos, safeDist / hops, conditions.sfi, ssn, conditions.kIndex);
+    bottleneckMuf = Math.min(bottleneckMuf, hopMuf);
   }
-
-  const midSolarCos = computeSolarZenithCos(midLat, midLon, conditions.utcHour, conditions.timestampMs);
-  const isDay = midSolarCos > 0.08;
-  if (isDay && band.centerMhz < 10.5) {
-    const absorption = ((10.5 - band.centerMhz) / 8.5) * (14 + conditions.sfi * 0.04) * Math.max(0.35, midSolarCos);
-    loss += absorption;
-  }
-
-  const stormPenalty = conditions.kIndex * (midLatAbs > 45 ? 3.2 : 1.6);
-  loss += stormPenalty;
 
   const txSolarCos = computeSolarZenithCos(txQth.lat, txQth.lon, conditions.utcHour, conditions.timestampMs);
   const rxSolarCos = computeSolarZenithCos(rxQth.lat, rxQth.lon, conditions.utcHour, conditions.timestampMs);
-  const crossesTerminator = Math.abs(txSolarCos) <= 0.25 || Math.abs(rxSolarCos) <= 0.25 || Math.abs(midSolarCos) <= 0.22;
-  const greylineBonus = conditions.greylineBoost && (crossesTerminator || safeDist > 2500) ? -6.5 : 0;
+  if (Math.abs(txSolarCos) <= 0.24 || Math.abs(rxSolarCos) <= 0.24) crossesTerminator = true;
+
+  // ITU-R P.533 / VOACAP basic free-space + multi-hop ground reflection loss
+  const fspl = 32.45 + 20 * Math.log10(band.centerMhz) + 20 * Math.log10(safeDist);
+  const groundReflectionLossDb = (hops - 1) * 2.1;
+  let loss = fspl * 0.72 + groundReflectionLossDb;
+
+  // Above-MUF ionospheric penetration / scatter loss
+  if (band.centerMhz > bottleneckMuf) {
+    const excessMhz = band.centerMhz - bottleneckMuf;
+    const esRelief = conditions.sporadicE && safeDist >= 450 && safeDist <= 2600 && band.centerMhz >= 14 ? 18 : 0;
+    loss += Math.max(0, excessMhz * 5.8 - esRelief);
+  }
+
+  // Non-deviative D-layer absorption proportional to cos(chi)^0.75 / (f + f_H)^2 across sunlit hops
+  const meanSunlit = sumSunlitCos / hops;
+  if (meanSunlit > 0.05 && band.centerMhz < 14.5) {
+    const gyroMhz = 1.4;
+    const dLayerCoeff = (1 + 0.0037 * ssn) * Math.pow(meanSunlit, 0.75) * hops;
+    const freqFactor = 1 / Math.pow((band.centerMhz + gyroMhz) / 5.2, 1.85);
+    const absorptionDb = Math.min(48, dLayerCoeff * freqFactor * 7.8);
+    loss += absorptionDb;
+  }
+
+  // Geomagnetic & auroral absorption penalty
+  const stormPenalty = conditions.kIndex * (maxAbsLat > 52 ? 3.4 : 1.7);
+  loss += stormPenalty;
+
+  // Greyline dawn/dusk ducting relief
+  const greylineBonus = conditions.greylineBoost && (crossesTerminator || safeDist > 2500) && conditions.kIndex <= 4 ? -6.5 : 0;
   loss += greylineBonus;
 
   const auroraFlutter = conditions.auroraActive
-    ? Math.min(1, 0.35 + conditions.kIndex * 0.07 + (midLatAbs > 45 ? 0.2 : 0))
+    ? Math.min(1, 0.35 + conditions.kIndex * 0.07 + (maxAbsLat > 50 ? 0.22 : 0))
     : Math.max(0, (conditions.kIndex - 4) * 0.08);
 
   return {
@@ -1074,22 +1329,42 @@ export function computePropagationPathLossDb(
   };
 }
 
-export function dbmToSMeterText(dbm: number): string {
-  if (dbm >= -73) {
-    const over = Math.round(dbm - -73);
+export const MIN_S_METER_DB_PER_STEP = 2;
+export const DEFAULT_S_METER_DB_PER_STEP = 6;
+export const MAX_S_METER_DB_PER_STEP = 12;
+export const S_METER_S9_REF_DBM = -73;
+
+export function clampSMeterDbPerStep(dbPerStep?: number): number {
+  if (typeof dbPerStep !== 'number' || !Number.isFinite(dbPerStep)) {
+    return DEFAULT_S_METER_DB_PER_STEP;
+  }
+  return Number(Math.max(MIN_S_METER_DB_PER_STEP, Math.min(MAX_S_METER_DB_PER_STEP, dbPerStep)).toFixed(1));
+}
+
+export function getSMeterS1ThresholdDbm(dbPerStep = DEFAULT_S_METER_DB_PER_STEP): number {
+  const step = clampSMeterDbPerStep(dbPerStep);
+  return Number((S_METER_S9_REF_DBM - 8 * step).toFixed(1));
+}
+
+export function dbmToSMeterText(dbm: number, dbPerStep = DEFAULT_S_METER_DB_PER_STEP): string {
+  const step = clampSMeterDbPerStep(dbPerStep);
+  if (dbm >= S_METER_S9_REF_DBM) {
+    const over = Math.round(dbm - S_METER_S9_REF_DBM);
     if (over < 5) return 'S9';
     return `S9+${Math.min(60, over)}`;
   }
-  const sUnit = Math.max(1, Math.min(9, Math.round(9 - (-73 - dbm) / 6)));
+  const sUnit = Math.max(1, Math.min(9, Math.round(9 - (S_METER_S9_REF_DBM - dbm) / step)));
   return `S${sUnit}`;
 }
 
-export function dbmToNormalizedMeter(dbm: number): number {
-  if (dbm <= -127) return 0.04;
-  if (dbm <= -73) {
-    return 0.04 + ((dbm - -127) / 54) * 0.56;
+export function dbmToNormalizedMeter(dbm: number, dbPerStep = DEFAULT_S_METER_DB_PER_STEP): number {
+  const step = clampSMeterDbPerStep(dbPerStep);
+  const floorDbm = S_METER_S9_REF_DBM - 9 * step;
+  if (dbm <= floorDbm) return 0.04;
+  if (dbm <= S_METER_S9_REF_DBM) {
+    return 0.04 + ((dbm - floorDbm) / (9 * step)) * 0.56;
   }
-  return Math.min(1, 0.6 + ((dbm - -73) / 60) * 0.4);
+  return Math.min(1, 0.6 + ((dbm - S_METER_S9_REF_DBM) / 60) * 0.4);
 }
 
 /**
@@ -1107,6 +1382,7 @@ export function computeTxSMeterReading(params: {
   toneFreqHz?: number;
   isTuningAtu?: boolean;
   timeSec: number;
+  sMeterDbPerStep?: number;
 }): { dbm: number; text: string; normalized: number } {
   const maxW = Math.max(1, params.maxPowerW ?? MAX_TX_POWER_W);
   const powerRatio = Math.max(0.05, Math.min(1, params.deliveredPowerW / maxW));
@@ -1161,8 +1437,8 @@ export function computeTxSMeterReading(params: {
   const dbm = Number((-114 + clampedEnv * powerFactor * 68).toFixed(1));
   return {
     dbm,
-    text: dbmToSMeterText(dbm),
-    normalized: dbmToNormalizedMeter(dbm),
+    text: dbmToSMeterText(dbm, params.sMeterDbPerStep),
+    normalized: dbmToNormalizedMeter(dbm, params.sMeterDbPerStep),
   };
 }
 
@@ -1188,7 +1464,12 @@ export function stepMeterNeedleNormalized(
 export interface VoacapPathEvaluation {
   mufMhz: number;
   fotMhz: number;
+  hpfMhz: number;
   lufMhz: number;
+  foF2Mhz: number;
+  ssn: number;
+  takeoffAngleDeg: number;
+  snrDb: number;
   reliabilityPct: number;
   circuitOpen: boolean;
   rating: PropagationRating;
@@ -1196,6 +1477,52 @@ export interface VoacapPathEvaluation {
   pathLossDb: number;
   modeLabel: string;
   reason: string;
+}
+
+/**
+ * Computes F2 critical frequency (foF2) and distance-adjusted VOACAP MUF (foF2 * M(d)F2)
+ * at a spherical great-circle control point.
+ */
+function computeVoacapControlPointMuf(
+  absLatDeg: number,
+  solarCos: number,
+  hopDistKm: number,
+  sfi: number,
+  ssn: number,
+  kIndex: number
+): number {
+  const foF2 = computeVoacapFoF2(absLatDeg, solarCos, sfi, ssn, kIndex);
+  // VOACAP M(d)F2 obliquity factor rises from ~1.05 (overhead NVIS) to ~3.25 at 3200 km F2 grazing hop
+  const clampedHop = Math.max(80, Math.min(3600, hopDistKm));
+  const obliquity = 1.05 + 2.2 * Math.pow(clampedHop / 3200, 0.62);
+  return Math.max(4.2, foF2 * obliquity);
+}
+
+function computeVoacapFoF2(
+  absLatDeg: number,
+  solarCos: number,
+  sfi: number,
+  ssn: number,
+  kIndex: number
+): number {
+  // Effective solar ionization blends live F10.7 SFI and VOACAP SSN (R12)
+  const effectiveSfi = Math.max(65, sfi * 0.65 + (63.7 + ssn * 0.728) * 0.35);
+  const baseFoF2 = 3.05 + (effectiveSfi - 65) * 0.044;
+  // Diurnal F2 response: peaks in sunlit afternoon, sustains post-sunset ionization
+  const illumFactor = 0.76 + Math.max(-0.24, Math.min(0.46, solarCos * 0.48));
+  // Appleton equatorial ionization anomaly peaks near +/- 15..25 deg magnetic latitude
+  const appletonBonus = absLatDeg <= 30 ? 1.12 - Math.abs(absLatDeg - 18) * 0.004 : Math.max(0.64, 1.06 - (absLatDeg - 30) * 0.0058);
+  const stormDepression = Math.max(0.42, 1 - kIndex * 0.058);
+  return Math.max(1.8, baseFoF2 * illumFactor * appletonBonus * stormDepression);
+}
+
+function computeVoacapTakeoffAngleDeg(hopDistKm: number, layerHeightKm = 300): number {
+  const earthRadiusKm = 6371;
+  const halfAngleRad = Math.max(0.005, Math.min(Math.PI / 2, hopDistKm / (2 * earthRadiusKm)));
+  const numerator = Math.cos(halfAngleRad) - earthRadiusKm / (earthRadiusKm + layerHeightKm);
+  const denom = Math.sin(halfAngleRad);
+  const elevDeg = (Math.atan2(numerator, denom) * 180) / Math.PI;
+  return Number(Math.max(3, Math.min(82, elevDeg)).toFixed(1));
 }
 
 function interpolateGreatCirclePoint(
@@ -1232,9 +1559,10 @@ function interpolateGreatCirclePoint(
 }
 
 /**
- * VOACAP-grade HF circuit prediction across great-circle F2 control points.
- * Models MUF, FOT (0.85*MUF), LUF (D-layer absorption & power), Sporadic-E,
- * Greyline ducting, Aurora oval blackout, and hourly UTC variation.
+ * VOACAP / ITU-R P.533 HF circuit prediction across spherical great-circle F2 control points.
+ * Models SSN (R12), foF2, M(d)F2 obliquity, MUF, FOT (0.85*MUF), HPF (1.15*MUF),
+ * LUF (D-layer absorption & ERP), takeoff angle, SNR, Sporadic-E, Greyline ducting,
+ * Aurora oval blackout, and hourly UTC variation.
  */
 export function evaluateVoacapPath(params: {
   bandId: BandId;
@@ -1249,17 +1577,24 @@ export function evaluateVoacapPath(params: {
   const band = getBandSpec(bandId);
   const distanceKm = haversineDistanceKm(rxQth, txQth);
   const safeDist = Math.max(25, distanceKm);
-  const powerW = Math.max(0.5, params.powerW ?? 15);
+  const powerW = Math.max(0.5, params.powerW ?? 100);
   const txGainDb = params.txAntennaGainDb ?? 4;
   const rxGainDb = params.rxAntennaGainDb ?? 4;
+  const ssn =
+    typeof conditions.ssn === 'number' && Number.isFinite(conditions.ssn)
+      ? Math.round(conditions.ssn)
+      : ssnFromSfi(conditions.sfi);
 
   const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3200)));
+  const hopDistKm = safeDist / hops;
+  const takeoffAngleDeg = distanceKm <= 160 ? 0 : computeVoacapTakeoffAngleDeg(hopDistKm);
   const controlPoints: Array<{ lat: number; lon: number }> = [];
   for (let h = 0; h < hops; h++) {
     controlPoints.push(interpolateGreatCirclePoint(txQth, rxQth, (h + 0.5) / hops));
   }
 
   let bottleneckMuf = 99;
+  let bottleneckFoF2 = 99;
   let maxSolarDayCos = -1;
   let maxAbsLat = Math.max(Math.abs(txQth.lat), Math.abs(rxQth.lat));
   let greylineHits = 0;
@@ -1271,11 +1606,9 @@ export function evaluateVoacapPath(params: {
     maxAbsLat = Math.max(maxAbsLat, absLat);
     if (Math.abs(solarCos) <= 0.24) greylineHits += 1;
 
-    const solarFactor = 9.4 + (conditions.sfi - 65) * 0.138;
-    const illumFactor = 0.78 + Math.max(-0.24, Math.min(0.46, solarCos * 0.5));
-    const stormDepression = Math.max(0.42, 1 - conditions.kIndex * 0.058);
-    const latFactor = absLat <= 28 ? 1.12 : Math.max(0.64, 1.08 - (absLat - 28) * 0.0055);
-    const hopMuf = Math.max(4.5, solarFactor * illumFactor * stormDepression * latFactor);
+    const hopFoF2 = computeVoacapFoF2(absLat, solarCos, conditions.sfi, ssn, conditions.kIndex);
+    const hopMuf = computeVoacapControlPointMuf(absLat, solarCos, hopDistKm, conditions.sfi, ssn, conditions.kIndex);
+    bottleneckFoF2 = Math.min(bottleneckFoF2, hopFoF2);
     bottleneckMuf = Math.min(bottleneckMuf, hopMuf);
   }
 
@@ -1283,11 +1616,16 @@ export function evaluateVoacapPath(params: {
   const rxSolarCos = computeSolarZenithCos(rxQth.lat, rxQth.lon, conditions.utcHour, conditions.timestampMs);
   if (Math.abs(txSolarCos) <= 0.24 || Math.abs(rxSolarCos) <= 0.24) greylineHits += 1;
 
+  const foF2Mhz = Number(bottleneckFoF2.toFixed(1));
   const mufMhz = Number(bottleneckMuf.toFixed(1));
   const fotMhz = Number((mufMhz * 0.85).toFixed(1));
+  const hpfMhz = Number((mufMhz * 1.15).toFixed(1));
 
-  // LUF scales with sunlit D-layer absorption, distance, K-index, and ERP
-  const erpRelief = Math.max(-1.2, Math.min(2.6, (10 * Math.log10(powerW / 15) + (txGainDb + rxGainDb - 8) * 0.35) * 0.18));
+  // LUF scales with sunlit D-layer absorption, distance, K-index, and station ERP
+  const erpRelief = Math.max(
+    -1.2,
+    Math.min(3.2, (10 * Math.log10(powerW / 15) + (txGainDb + rxGainDb - 8) * 0.35) * 0.18)
+  );
   const sunlitFactor = Math.max(0, maxSolarDayCos);
   const lufBase =
     1.5 +
@@ -1304,13 +1642,24 @@ export function evaluateVoacapPath(params: {
     conditions
   );
 
+  // Predicted VOACAP 2.7 kHz SSB channel SNR estimate
+  const txPowerDbm = 10 * Math.log10(powerW * 1000);
+  const bandNoiseDbm = -124 + Math.max(0, (14 - band.centerMhz) * 1.15) + conditions.kIndex * 1.3 + (conditions.auroraActive ? 4 : 0);
+  const predictedRxDbm = txPowerDbm + txGainDb + rxGainDb - pathLossDb;
+  const snrDb = Number((predictedRxDbm - bandNoiseDbm).toFixed(1));
+
   // Local groundwave (< 160 km) bypasses skywave skip zone unless extreme high-band blackout
   if (distanceKm <= 160) {
     const stormBlocked = conditions.auroraActive && conditions.kIndex >= 8 && band.centerMhz >= 21;
     return {
       mufMhz,
       fotMhz,
+      hpfMhz,
       lufMhz,
+      foF2Mhz,
+      ssn,
+      takeoffAngleDeg: 0,
+      snrDb,
       reliabilityPct: stormBlocked ? 10 : 96,
       circuitOpen: !stormBlocked,
       rating: stormBlocked ? 'Aurora' : 'Excellent',
@@ -1330,25 +1679,25 @@ export function evaluateVoacapPath(params: {
     maxAbsLat <= 60;
 
   let rel = 88;
-  let modeLabel = `${hops}-Hop F2`;
-  let reason = `F2 Open (MUF ${mufMhz} MHz)`;
+  let modeLabel = `${hops}F2`;
+  let reason = `VOACAP ${hops}F2 Open (MUF ${mufMhz} MHz)`;
 
-  if (band.centerMhz > mufMhz * 1.12) {
+  if (band.centerMhz > hpfMhz) {
     if (esOpen) {
       rel = Math.max(42, 74 - (band.centerMhz - mufMhz) * 3.5 - conditions.kIndex * 4);
-      modeLabel = 'Sporadic-E';
-      reason = `Es Skip Open (${Math.round(rel)}% REL)`;
+      modeLabel = '1Es';
+      reason = `Sporadic-E Skip (${Math.round(rel)}% REL)`;
     } else {
       const overRatio = (band.centerMhz - mufMhz) / Math.max(2, mufMhz);
-      rel = Math.max(2, Math.round(28 - overRatio * 85 - conditions.kIndex * 4));
+      rel = Math.max(2, Math.round(24 - overRatio * 88 - conditions.kIndex * 4));
       modeLabel = 'Above MUF';
-      reason = `Closed: ${band.centerMhz} MHz > MUF ${mufMhz} MHz`;
+      reason = `Closed: ${band.centerMhz} MHz > HPF ${hpfMhz} MHz`;
     }
   } else if (band.centerMhz > fotMhz) {
-    // Between FOT and MUF+12% — transition band
-    const frac = (band.centerMhz - fotMhz) / Math.max(0.5, mufMhz * 1.12 - fotMhz);
-    rel = Math.round(86 - frac * 42 - conditions.kIndex * 4);
-    reason = `Marginal MUF (${Math.round(rel)}% REL)`;
+    // Between FOT (90% decile) and HPF (10% decile) — smooth VOACAP MUF probability curve
+    const frac = (band.centerMhz - fotMhz) / Math.max(0.5, hpfMhz - fotMhz);
+    rel = Math.round(88 - frac * 52 - conditions.kIndex * 4);
+    reason = `VOACAP MUF Transition (${Math.round(rel)}% REL)`;
   }
 
   if (band.centerMhz < lufMhz) {
@@ -1358,14 +1707,21 @@ export function evaluateVoacapPath(params: {
     reason = `Closed: D-Layer LUF ${lufMhz} MHz`;
   }
 
-  if (conditions.greylineBoost && greylineHits > 0 && conditions.kIndex <= 4 && band.centerMhz <= mufMhz * 1.08) {
+  // Slight ERP/SNR adjustment so 100W / 500W PA improves marginal paths realistically
+  if (snrDb > 22 && rel >= 25 && rel < 96) {
+    rel = Math.min(97, rel + Math.min(6, Math.round((snrDb - 22) * 0.25)));
+  } else if (snrDb < -8) {
+    rel = Math.max(2, rel - Math.min(18, Math.round((-8 - snrDb) * 0.7)));
+  }
+
+  if (conditions.greylineBoost && greylineHits > 0 && conditions.kIndex <= 4 && band.centerMhz <= hpfMhz) {
     rel = Math.min(99, rel + 12);
     if (rel >= 45) reason = `Greyline Duct (${Math.round(rel)}% REL)`;
   }
 
   if (polarStorm) {
     rel = Math.min(rel, conditions.kIndex >= 7 ? 12 : 24);
-    modeLabel = 'Aurora Scatter';
+    modeLabel = 'Aurora';
     reason = rel < 18 ? 'Aurora Polar Blackout' : 'Aurora Flutter Path';
   } else if (conditions.kIndex >= 5) {
     rel = Math.max(5, rel - (conditions.kIndex - 4) * 14);
@@ -1374,20 +1730,26 @@ export function evaluateVoacapPath(params: {
   rel = Math.max(1, Math.min(99, Math.round(rel)));
   const circuitOpen = rel >= 18;
 
-  const rating: PropagationRating = polarStorm && rel < 30
-    ? 'Aurora'
-    : rel >= 80
-    ? 'Excellent'
-    : rel >= 55
-    ? 'Good'
-    : rel >= 25
-    ? 'Fair'
-    : 'Poor';
+  const rating: PropagationRating =
+    polarStorm && rel < 30
+      ? 'Aurora'
+      : rel >= 80
+      ? 'Excellent'
+      : rel >= 55
+      ? 'Good'
+      : rel >= 25
+      ? 'Fair'
+      : 'Poor';
 
   return {
     mufMhz,
     fotMhz,
+    hpfMhz,
     lufMhz,
+    foF2Mhz,
+    ssn,
+    takeoffAngleDeg,
+    snrDb,
     reliabilityPct: rel,
     circuitOpen,
     rating,
@@ -1399,6 +1761,44 @@ export function evaluateVoacapPath(params: {
 }
 
 /**
+ * Computes a 24-hour UTC VOACAP circuit reliability & MUF table from `txQth` to `rxQth`.
+ */
+export function evaluateVoacap24HourForecast(params: {
+  bandId: BandId;
+  txQth: QthLocation;
+  rxQth: QthLocation;
+  powerW?: number;
+  conditions: PropagationConditions;
+}): Array<{ utcHour: number; reliabilityPct: number; mufMhz: number; fotMhz: number; lufMhz: number; rating: PropagationRating }> {
+  const rows: Array<{
+    utcHour: number;
+    reliabilityPct: number;
+    mufMhz: number;
+    fotMhz: number;
+    lufMhz: number;
+    rating: PropagationRating;
+  }> = [];
+  for (let h = 0; h < 24; h++) {
+    const ev = evaluateVoacapPath({
+      bandId: params.bandId,
+      txQth: params.txQth,
+      rxQth: params.rxQth,
+      powerW: params.powerW,
+      conditions: { ...params.conditions, utcHour: h },
+    });
+    rows.push({
+      utcHour: h,
+      reliabilityPct: ev.reliabilityPct,
+      mufMhz: ev.mufMhz,
+      fotMhz: ev.fotMhz,
+      lufMhz: ev.lufMhz,
+      rating: ev.rating,
+    });
+  }
+  return rows;
+}
+
+/**
  * Evaluates VOACAP area propagation from the operator's own QTH location (`originQth`)
  * to any coordinate `(targetLat, targetLon)` across the world map, updated hourly.
  */
@@ -1407,13 +1807,17 @@ export function evaluateVoacapCoverageFromQth(
   targetLat: number,
   targetLon: number,
   bandId: BandId,
-  conditions: PropagationConditions
+  conditions: PropagationConditions,
+  powerW = 100
 ): {
   rating: PropagationRating;
   reliabilityPct: number;
   mufMhz: number;
   fotMhz: number;
+  hpfMhz: number;
   lufMhz: number;
+  snrDb: number;
+  takeoffAngleDeg: number;
   circuitOpen: boolean;
   modeLabel: string;
   isDaylight: boolean;
@@ -1429,7 +1833,7 @@ export function evaluateVoacapCoverageFromQth(
     bandId,
     txQth: originQth,
     rxQth: { lat: targetLat, lon: targetLon, grid: maidenheadFromLatLon(targetLat, targetLon) },
-    powerW: 15,
+    powerW,
     conditions,
   });
   return {
@@ -1437,7 +1841,10 @@ export function evaluateVoacapCoverageFromQth(
     reliabilityPct: path.reliabilityPct,
     mufMhz: path.mufMhz,
     fotMhz: path.fotMhz,
+    hpfMhz: path.hpfMhz,
     lufMhz: path.lufMhz,
+    snrDb: path.snrDb,
+    takeoffAngleDeg: path.takeoffAngleDeg,
     circuitOpen: path.circuitOpen,
     modeLabel: path.modeLabel,
     isDaylight: targetSolarCos > 0.05,
@@ -1495,6 +1902,7 @@ export function evaluateRemoteSignal(params: {
   rxRotorHeadingDeg: number;
   rxRfGainPct: number;
   conditions: PropagationConditions;
+  sMeterDbPerStep?: number;
 }): SignalEvaluation {
   const {
     station,
@@ -1506,6 +1914,7 @@ export function evaluateRemoteSignal(params: {
     rxRotorHeadingDeg,
     rxRfGainPct,
     conditions,
+    sMeterDbPerStep,
   } = params;
 
   const distanceKm = haversineDistanceKm(rxQth, station.qth);
@@ -1558,8 +1967,8 @@ export function evaluateRemoteSignal(params: {
     rxPowerDbm,
     noiseFloorDbm,
     snrDb,
-    sMeterText: dbmToSMeterText(effectiveDbm),
-    sMeterNormalized: dbmToNormalizedMeter(effectiveDbm),
+    sMeterText: dbmToSMeterText(effectiveDbm, sMeterDbPerStep),
+    sMeterNormalized: dbmToNormalizedMeter(effectiveDbm, sMeterDbPerStep),
     auroraFlutter: voacap.auroraFlutter,
     inPassband,
     freqOffsetHz,

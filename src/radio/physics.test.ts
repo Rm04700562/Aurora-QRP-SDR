@@ -4,6 +4,7 @@ import {
   BANDS,
   calculateBearingDeg,
   clampFrequencyToBand,
+  clampSMeterDbPerStep,
   computeAntennaGainDb,
   computeAntennaTakeoffBonusDb,
   computeGreyLineTerminator,
@@ -15,12 +16,15 @@ import {
   computeTxFoldbackPower,
   computeTxSMeterReading,
   DEFAULT_PROPAGATION,
+  DEFAULT_S_METER_DB_PER_STEP,
   DEFAULT_TX_POWER_W,
+  dbmToNormalizedMeter,
   dbmToSMeterText,
   evaluateAllWorldRegions,
   evaluateBandCondition,
   evaluateGlobalPropagationCell,
   evaluateRemoteSignal,
+  evaluateVoacap24HourForecast,
   evaluateVoacapCoverageFromQth,
   evaluateVoacapPath,
   formatFrequencyMhz,
@@ -30,9 +34,11 @@ import {
   getLeftBandButtonClass,
   getMsUntilNextUtcHour,
   getNextTopOfHourUtcLabel,
+  getSMeterS1ThresholdDbm,
   getSubsolarPoint,
   hasSendableMorse,
   haversineDistanceKm,
+  isPropagationSnapshotStale,
   isSameFrequencyAndPropagationOpen,
   isSwrHigh,
   maidenheadFromLatLon,
@@ -40,7 +46,9 @@ import {
   MAX_TX_POWER_W,
   morseDurationMs,
   morseTimeline,
+  parseNoaaSwpcFeeds,
   sanitizeCwText,
+  ssnFromSfi,
   stepMeterNeedleNormalized,
   stepRotorToward,
   textToMorse,
@@ -144,6 +152,37 @@ test('evaluateRemoteSignal detects passband tuning and S-meter formatting', () =
   });
   assert.equal(tuned.inPassband, true);
   assert.ok(tuned.snrDb > 0);
+});
+
+test('S-meter calibration adjusts sensitivity (dB/step) cleanly around the S9 = -73 dBm reference', () => {
+  assert.equal(DEFAULT_S_METER_DB_PER_STEP, 6);
+  assert.equal(clampSMeterDbPerStep(undefined), 6);
+  assert.equal(clampSMeterDbPerStep(0.5), 2);
+  assert.equal(clampSMeterDbPerStep(25), 12);
+  assert.equal(clampSMeterDbPerStep(4.5), 4.5);
+
+  // S9 anchor remains -73 dBm across all dB/step settings
+  for (const step of [3, 6, 9, 12]) {
+    assert.equal(dbmToSMeterText(-73, step), 'S9');
+    assert.equal(dbmToSMeterText(-53, step), 'S9+20');
+  }
+
+  // At -103 dBm (30 dB below S9):
+  // - 6 dB/step (IARU std): 9 - 30/6 = S4
+  // - 3 dB/step (tight/high-sensitivity): S1 threshold is -97 dBm, so -103 dBm sits at S1
+  // - 10 dB/step (wide range): 9 - 30/10 = S6
+  assert.equal(getSMeterS1ThresholdDbm(6), -121);
+  assert.equal(getSMeterS1ThresholdDbm(3), -97);
+  assert.equal(getSMeterS1ThresholdDbm(10), -153);
+  assert.equal(dbmToSMeterText(-103, 6), 'S4');
+  assert.equal(dbmToSMeterText(-103, 3), 'S1');
+  assert.equal(dbmToSMeterText(-103, 10), 'S6');
+
+  // Normalized meter needle tracks the calibrated step smoothly
+  const normAt3 = dbmToNormalizedMeter(-103, 3);
+  const normAt6 = dbmToNormalizedMeter(-103, 6);
+  const normAt10 = dbmToNormalizedMeter(-103, 10);
+  assert.ok(normAt3 < normAt6 && normAt6 < normAt10);
 });
 
 test('Morse encoder and timeline produce valid CW elements', () => {
@@ -479,12 +518,49 @@ test('all bands have long-range DX antennas with realistic resonance, SWR, and r
   }
 
   // Rotatable vs fixed antenna properties
-  for (const fixedId of ['dipole', 'vertical', 'efhw', 'dx60m', 'dx80m', 'dx160m'] as const) {
+  for (const fixedId of ['dipole', 'vertical', 'idcVertical', 'efhw', 'dx60m', 'dx80m', 'dx160m'] as const) {
     assert.equal(getAntennaSpec(fixedId).isRotatable, false, `${fixedId} must be non-rotatable`);
   }
   for (const rotId of ['yagi5', 'quad5', 'steppir3', 'magloop', 'dx10m', 'dx15m', 'dx20m', 'dx40m'] as const) {
     assert.equal(getAntennaSpec(rotId).isRotatable, true, `${rotId} must be rotatable`);
   }
+});
+
+test('10m-160m IDC Vertical covers all HF bands with realistic omni low-angle DX gain and flat broadband SWR', () => {
+  const spec = getAntennaSpec('idcVertical');
+  assert.equal(spec.name, '10m-160m IDC Vertical');
+  assert.equal(spec.isDirectional, false);
+  assert.equal(spec.isRotatable, false);
+  assert.equal(spec.beamwidthDeg, 360);
+  assert.equal(spec.resonantBands.length, BANDS.length);
+
+  // Omnidirectional across all bearings and resonant with low SWR on every band 10m-160m
+  for (const band of BANDS) {
+    assert.ok(spec.resonantBands.includes(band.id), `IDC Vertical should be resonant on ${band.id}`);
+    const gainN = computeAntennaGainDb('idcVertical', 0, 142, band.id);
+    const gainE = computeAntennaGainDb('idcVertical', 90, 142, band.id);
+    const gainS = computeAntennaGainDb('idcVertical', 180, 142, band.id);
+    assert.equal(gainN, gainE);
+    assert.equal(gainE, gainS);
+
+    const swrCenter = computeSwr('idcVertical', band.id, 0, band.defaultHz);
+    assert.ok(swrCenter <= 1.6, `Expected flat broadband SWR <= 1.6 on ${band.id}, got ${swrCenter}`);
+  }
+
+  // Mid-HF nominal ~3.3 dBi outperforms standard 1/4-wave vertical while 160m tapers slightly near cone cutoff
+  const idc20Gain = computeAntennaGainDb('idcVertical', 45, 0, '20m');
+  const quarter20Gain = computeAntennaGainDb('vertical', 45, 0, '20m');
+  const idc160Gain = computeAntennaGainDb('idcVertical', 45, 0, '160m');
+  assert.equal(idc20Gain, 3.3);
+  assert.ok(idc20Gain > quarter20Gain + 1.5, 'IDC Vertical should outperform standard 1/4-wave vertical on 20m');
+  assert.ok(idc160Gain < idc20Gain && idc160Gain >= 1.5, '160m gain should taper realistically near lower cone cutoff');
+
+  // 160m SWR stays resonant & low compared to standard 1/4-wave vertical off-band mismatch
+  assert.ok(computeSwr('idcVertical', '160m', 0, 1_840_000) < computeSwr('vertical', '160m', 0, 1_840_000) - 3.0);
+
+  // Low-angle DX launch bonus on long paths and overhead NVIS null on short 40m/80m hops
+  assert.ok(computeAntennaTakeoffBonusDb('idcVertical', '20m', 7000) > computeAntennaTakeoffBonusDb('dipole', '20m', 7000));
+  assert.ok(computeAntennaTakeoffBonusDb('idcVertical', '40m', 400) < computeAntennaTakeoffBonusDb('dipole', '40m', 400));
 });
 
 test('VOACAP path & coverage models QTH-relative propagation and gates audio/signals strictly by frequency and open path', () => {
@@ -636,6 +712,103 @@ test('getLeftBandButtonClass keeps left-side band buttons black in both active a
   assert.ok(activeClass.split(/\s+/).includes('bg-black'));
   assert.notEqual(activeClass, inactiveClass);
 });
+
+test('parseNoaaSwpcFeeds picks newest entries regardless of feed sort order and derives SSN', () => {
+  // f107_cm_flux.json is newest-first descending; planetary K-index & solar cycle are oldest-first ascending
+  const parsed = parseNoaaSwpcFeeds({
+    fluxData: [
+      { time_tag: '2026-12-03T20:00:00', flux: 127 },
+      { time_tag: '2026-12-02T20:00:00', flux: 118 },
+      { time_tag: '2026-10-23T20:00:00', flux: 100 },
+    ],
+    kpData: [
+      { time_tag: '2026-12-03T12:00:00', Kp: 3, a_running: 14 },
+      { time_tag: '2026-12-03T18:00:00', Kp: 1, a_running: 4 },
+    ],
+    solarCycleData: [
+      { 'time-tag': '2026-10', ssn: 82, observed_swpc_ssn: 85.4 },
+      { 'time-tag': '2026-11', ssn: 67, observed_swpc_ssn: 73.13 },
+    ],
+  });
+
+  assert.equal(parsed.sfi, 127);
+  assert.equal(parsed.kIndex, 1);
+  assert.equal(parsed.aIndex, 4);
+  assert.equal(parsed.ssn, 73);
+  assert.equal(parsed.observedAtUtc, '2026-12-03 20:00 UTC');
+
+  // Falls back to ITU-R P.371 ssnFromSfi when solarCycleData is omitted
+  const sfiOnly = parseNoaaSwpcFeeds({
+    fluxData: [{ time_tag: '2026-12-03T20:00:00', flux: 150 }],
+  });
+  assert.equal(sfiOnly.sfi, 150);
+  assert.equal(sfiOnly.ssn, ssnFromSfi(150));
+  assert.ok(ssnFromSfi(150) > ssnFromSfi(90));
+});
+
+test('isPropagationSnapshotStale detects UTC hour rollover and stale timestamps', () => {
+  const hour12 = Date.UTC(2026, 11, 3, 12, 5, 0);
+  const snap12 = computeHourlyPropagationSnapshot(hour12, { sfi: 127, ssn: 73, kIndex: 1, aIndex: 4 });
+
+  assert.equal(isPropagationSnapshotStale(snap12, Date.UTC(2026, 11, 3, 12, 59, 59)), false);
+  assert.equal(isPropagationSnapshotStale(snap12, Date.UTC(2026, 11, 3, 13, 0, 0)), true);
+  assert.equal(isPropagationSnapshotStale(null, hour12), true);
+  assert.ok(typeof snap12.ssn === 'number' && snap12.ssn > 60 && snap12.ssn < 100);
+});
+
+test('VOACAP ITU-R P.533 path model computes SSN, foF2, MUF/FOT/HPF/LUF, TOA, trans-Pacific hops, and 24h forecast', () => {
+  const tokyo = { lat: 35.6762, lon: 139.6503, grid: 'PM95' };
+  const losAngeles = { lat: 34.0522, lon: -118.2437, grid: 'DM04' };
+  const pacDaySnap = computeHourlyPropagationSnapshot(Date.UTC(2026, 11, 3, 22, 0, 0), {
+    sfi: 155,
+    ssn: 118,
+    kIndex: 2,
+    aIndex: 7,
+  });
+
+  const pac15m = evaluateVoacapPath({
+    bandId: '15m',
+    txQth: tokyo,
+    rxQth: losAngeles,
+    powerW: 100,
+    conditions: pacDaySnap,
+  });
+
+  assert.ok(pac15m.ssn >= 100);
+  assert.ok(pac15m.foF2Mhz >= 3 && pac15m.foF2Mhz <= 16);
+  assert.ok(pac15m.mufMhz > pac15m.foF2Mhz * 2, 'Oblique M(d)F2 MUF must exceed vertical foF2');
+  assert.equal(pac15m.fotMhz, Number((pac15m.mufMhz * 0.85).toFixed(1)));
+  assert.equal(pac15m.hpfMhz, Number((pac15m.mufMhz * 1.15).toFixed(1)));
+  assert.ok(pac15m.lufMhz >= 1.4 && pac15m.lufMhz < pac15m.mufMhz);
+  assert.ok(pac15m.takeoffAngleDeg >= 3 && pac15m.takeoffAngleDeg <= 25);
+  assert.ok(Number.isFinite(pac15m.snrDb));
+
+  // Higher TX power improves SNR and lowers effective LUF
+  const pac5w = evaluateVoacapPath({
+    bandId: '15m',
+    txQth: tokyo,
+    rxQth: losAngeles,
+    powerW: 5,
+    conditions: pacDaySnap,
+  });
+  assert.ok(pac15m.snrDb > pac5w.snrDb + 10);
+  assert.ok(pac15m.lufMhz <= pac5w.lufMhz);
+
+  // 24-hour VOACAP forecast produces 24 hourly rows with diurnal variation
+  const forecast = evaluateVoacap24HourForecast({
+    bandId: '15m',
+    txQth: tokyo,
+    rxQth: losAngeles,
+    powerW: 100,
+    conditions: pacDaySnap,
+  });
+  assert.equal(forecast.length, 24);
+  assert.equal(forecast[0].utcHour, 0);
+  assert.equal(forecast[23].utcHour, 23);
+  const mufs = forecast.map((r) => r.mufMhz);
+  assert.ok(Math.max(...mufs) > Math.min(...mufs) + 4, '24h VOACAP MUF should vary across UTC hours');
+});
+
 
 
 

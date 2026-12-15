@@ -10,10 +10,17 @@ import {
   Radio,
   Send,
   Square,
+  SwitchCamera,
   Tag,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  CameraFacingMode,
+  classifyCameraError,
+  isVideoFrameReady,
+  openCameraStreamWithFallback,
+} from '../utils/cameraCapture';
 import {
   decodeBase64ToRgb,
   demodulateSstvAudioToRgb,
@@ -58,6 +65,7 @@ interface SstvModuleProps {
   onSelectRxGalleryItem: (frame: SstvFramePayload) => void;
   onStopDigitalTx: () => void;
   onTuneToFrequency: (hz: number, mode?: RadioMode) => void;
+  onChangeSstvMode?: (mode: SstvModeId) => void;
 }
 
 type BuiltinPictureId =
@@ -344,6 +352,7 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
   onSelectRxGalleryItem,
   onStopDigitalTx,
   onTuneToFrequency,
+  onChangeSstvMode,
 }) => {
   const [sstvMode, setSstvMode] = useState<SstvModeId>('Robot 36');
   const [selectedSource, setSelectedSource] = useState<
@@ -358,11 +367,21 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
   const captionDirtyRef = useRef(false);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [capturingCam, setCapturingCam] = useState(false);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraStreamVersion, setCameraStreamVersion] = useState(0);
+  const [cameraFacing, setCameraFacing] = useState<CameraFacingMode>('user');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [activeDeviceId, setActiveDeviceId] = useState<string | undefined>(undefined);
 
   const sstvTxCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sstvRxCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const customRgbRef = useRef<Uint8Array | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraFileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraRequestIdRef = useRef(0);
 
   const stdSstvHz = getStandardSstvFrequency(band);
   const modeSpec = SSTV_MODE_SPECS[sstvMode] ?? SSTV_MODE_SPECS['Robot 36'];
@@ -440,7 +459,7 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
       stampBannerAndCapture(ctx, sstvCaption);
     }
     customRgbRef.current = extractCanvasRgb(canvas);
-  }, [selectedSource, customPictures, showOverlay, sstvCaption, sstvMode, callsign]);
+  }, [selectedSource, customPictures, showOverlay, sstvCaption, sstvMode, callsign, cameraOpen, showPicturePicker]);
 
   // Progressive SSTV RX Scanline Raster Renderer
   useEffect(() => {
@@ -497,7 +516,7 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
       ctx.fillStyle = '#34d399';
       ctx.fillRect(0, visibleRows, w, 1);
     }
-  }, [sstvRxFrame, sstvRxProgress]);
+  }, [sstvRxFrame, sstvRxProgress, showPicturePicker]);
 
   const loadFilesFromDevice = (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -542,56 +561,181 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
     loadFilesFromDevice(e.dataTransfer.files);
   };
 
-  const handleWebcamSnap = async () => {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraNotice('Camera unavailable in this browser');
+  const stopCameraStream = () => {
+    cameraRequestIdRef.current += 1;
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore already-stopped track
+        }
+      });
+      cameraStreamRef.current = null;
+    }
+    if (cameraVideoRef.current) {
+      cameraVideoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+  };
+
+  const closeCamera = () => {
+    stopCameraStream();
+    setCameraOpen(false);
+    setCapturingCam(false);
+  };
+
+  // Ensure camera hardware LED is released cleanly whenever the SSTV panel unmounts
+  useEffect(() => {
+    return () => {
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((t) => t.stop());
+        cameraStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  // Bind active MediaStream to the mounted <video> viewfinder element
+  useEffect(() => {
+    const video = cameraVideoRef.current;
+    const stream = cameraStreamRef.current;
+    if (!cameraOpen || !video || !stream) return;
+
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', 'true');
+
+    const markReadyIfDecoded = () => {
+      if (isVideoFrameReady(video)) {
+        setCameraReady(true);
+      }
+    };
+
+    video.addEventListener('loadedmetadata', markReadyIfDecoded);
+    video.addEventListener('loadeddata', markReadyIfDecoded);
+    video.addEventListener('canplay', markReadyIfDecoded);
+    void video.play().then(markReadyIfDecoded).catch(() => {});
+
+    // Fallback poll in case browser already buffered frames before listener attached
+    const readyPoll = window.setInterval(markReadyIfDecoded, 120);
+    return () => {
+      window.clearInterval(readyPoll);
+      video.removeEventListener('loadedmetadata', markReadyIfDecoded);
+      video.removeEventListener('loadeddata', markReadyIfDecoded);
+      video.removeEventListener('canplay', markReadyIfDecoded);
+    };
+  }, [cameraOpen, cameraStreamVersion]);
+
+  const startCameraPreview = async (opts?: { facingMode?: CameraFacingMode; deviceId?: string }) => {
+    setShowPicturePicker(false);
+    setCameraNotice(null);
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCameraNotice('Live camera API unavailable here. Use Take Photo to capture from your device.');
+      cameraFileInputRef.current?.click();
       return;
     }
+
+    stopCameraStream();
+    const reqId = cameraRequestIdRef.current;
     setCapturingCam(true);
-    setCameraNotice(null);
-    let stream: MediaStream | null = null;
+
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      const stream = await openCameraStreamWithFallback(navigator.mediaDevices, {
+        facingMode: opts?.facingMode ?? cameraFacing,
+        deviceId: opts?.deviceId,
+      });
+
+      // Discard stale stream if user closed camera or unmounted while waiting for permission
+      if (cameraRequestIdRef.current !== reqId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
       }
-      const video = document.createElement('video');
-      video.srcObject = stream;
-      video.muted = true;
-      video.playsInline = true;
-      video.setAttribute('playsinline', 'true');
-      await video.play();
-      const snapCanvas = document.createElement('canvas');
-      snapCanvas.width = SSTV_WIDTH;
-      snapCanvas.height = SSTV_HEIGHT;
-      const snapCtx = snapCanvas.getContext('2d');
-      if (snapCtx) {
-        drawCoverFit(
-          snapCtx,
-          video,
-          video.videoWidth || 320,
-          video.videoHeight || 240,
-          SSTV_WIDTH,
-          SSTV_HEIGHT
-        );
-        const dataUrl = snapCanvas.toDataURL('image/png');
-        const img = new window.Image();
-        img.onload = () => {
-          const picId = `cam-${Date.now()}`;
-          setCustomPictures((prev) =>
-            [{ id: picId, label: 'Webcam Snap', dataUrl, imgEl: img }, ...prev].slice(0, 16)
-          );
-          setSelectedSource({ kind: 'custom', id: picId });
-        };
-        img.src = dataUrl;
+
+      cameraStreamRef.current = stream;
+      const activeTrackDeviceId = stream.getVideoTracks()[0]?.getSettings?.().deviceId;
+      if (activeTrackDeviceId) {
+        setActiveDeviceId(activeTrackDeviceId);
       }
-    } catch {
-      setCameraNotice('Webcam blocked or not connected');
+      setCameraStreamVersion((v) => v + 1);
+      setCameraOpen(true);
+
+      // Enumerate available cameras so user can switch between webcams / front & rear cameras
+      if (navigator.mediaDevices.enumerateDevices) {
+        try {
+          const allDevices = await navigator.mediaDevices.enumerateDevices();
+          if (cameraRequestIdRef.current === reqId) {
+            setVideoDevices(allDevices.filter((d) => d.kind === 'videoinput'));
+          }
+        } catch {
+          // Ignore device enumeration errors
+        }
+      }
+    } catch (err) {
+      if (cameraRequestIdRef.current !== reqId) return;
+      const classified = classifyCameraError(err);
+      setCameraNotice(classified.message);
+      setCameraOpen(false);
     } finally {
-      stream?.getTracks().forEach((t) => t.stop());
-      setCapturingCam(false);
+      if (cameraRequestIdRef.current === reqId) {
+        setCapturingCam(false);
+      }
     }
+  };
+
+  const handleToggleCamera = () => {
+    if (cameraOpen) {
+      closeCamera();
+    } else {
+      void startCameraPreview();
+    }
+  };
+
+  const handleSwitchCamera = () => {
+    if (capturingCam) return;
+    if (videoDevices.length > 1) {
+      const curIdx = videoDevices.findIndex((d) => d.deviceId === activeDeviceId);
+      const nextDevice = videoDevices[(curIdx + 1) % videoDevices.length];
+      if (nextDevice?.deviceId) {
+        setActiveDeviceId(nextDevice.deviceId);
+        void startCameraPreview({ deviceId: nextDevice.deviceId });
+        return;
+      }
+    }
+    const nextFacing: CameraFacingMode = cameraFacing === 'user' ? 'environment' : 'user';
+    setCameraFacing(nextFacing);
+    void startCameraPreview({ facingMode: nextFacing });
+  };
+
+  const handleCaptureCameraFrame = () => {
+    const video = cameraVideoRef.current;
+    if (!isVideoFrameReady(video) || !video) {
+      setCameraNotice('Waiting for camera video frame...');
+      return;
+    }
+
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = SSTV_WIDTH;
+    snapCanvas.height = SSTV_HEIGHT;
+    const snapCtx = snapCanvas.getContext('2d');
+    if (!snapCtx) return;
+
+    drawCoverFit(snapCtx, video, video.videoWidth, video.videoHeight, SSTV_WIDTH, SSTV_HEIGHT);
+    const dataUrl = snapCanvas.toDataURL('image/png');
+    const img = new window.Image();
+    img.onload = () => {
+      const now = new Date();
+      const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const picId = `cam-${Date.now()}`;
+      setCustomPictures((prev) =>
+        [{ id: picId, label: `Cam ${stamp}`, dataUrl, imgEl: img }, ...prev].slice(0, 16)
+      );
+      setSelectedSource({ kind: 'custom', id: picId });
+      setCameraNotice(null);
+      closeCamera();
+    };
+    img.src = dataUrl;
   };
 
   const handleUseRxAsTxPicture = () => {
@@ -676,6 +820,16 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
         onChange={handleUploadSstvImages}
         className="hidden"
       />
+      {/* Hidden native device camera capture fallback for mobile or restricted browsers */}
+      <input
+        ref={cameraFileInputRef}
+        type="file"
+        accept="image/*"
+        capture="user"
+        data-testid="sstv-camera-file-input"
+        onChange={handleUploadSstvImages}
+        className="hidden"
+      />
 
       {/* Top Format + Picture Selector + DSP Loopback + TX Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-tabular">
@@ -684,7 +838,11 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
             aria-label="SSTV Format"
             data-testid="sstv-mode-select"
             value={sstvMode}
-            onChange={(e) => setSstvMode(e.target.value as SstvModeId)}
+            onChange={(e) => {
+              const next = e.target.value as SstvModeId;
+              setSstvMode(next);
+              onChangeSstvMode?.(next);
+            }}
             className="px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] text-sky-300 cursor-pointer"
           >
             {SSTV_FORMATS.map((fmt) => (
@@ -722,13 +880,18 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
 
           <button
             type="button"
-            disabled={!isPoweredOn || capturingCam}
-            onClick={() => void handleWebcamSnap()}
-            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-slate-300 cursor-pointer disabled:opacity-40"
-            title="Capture snapshot from webcam onto TX Frame"
+            data-testid="sstv-camera-button"
+            disabled={capturingCam}
+            onClick={handleToggleCamera}
+            className={`flex items-center gap-0.5 px-1.5 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
+              cameraOpen
+                ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                : 'border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-slate-300'
+            }`}
+            title={cameraOpen ? 'Close live camera viewfinder' : 'Open live webcam viewfinder to capture TX Frame'}
           >
             <Camera className="w-2.5 h-2.5" />
-            <span>{capturingCam ? 'Cam...' : 'Cam'}</span>
+            <span>{capturingCam ? 'Opening...' : cameraOpen ? 'Close Cam' : 'Cam'}</span>
           </button>
 
           <button
@@ -809,8 +972,28 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
       </div>
 
       {cameraNotice && (
-        <div className="text-[10px] font-mono-tabular text-amber-300 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30">
-          {cameraNotice}
+        <div
+          data-testid="sstv-camera-notice"
+          className="flex items-center justify-between gap-2 text-[10px] font-mono-tabular text-amber-300 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30"
+        >
+          <span className="truncate">{cameraNotice}</span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => cameraFileInputRef.current?.click()}
+              className="px-1.5 py-0.5 rounded border border-amber-400/60 bg-amber-500/20 hover:bg-amber-500 hover:text-slate-950 text-amber-200 cursor-pointer"
+            >
+              Take Photo
+            </button>
+            <button
+              type="button"
+              onClick={() => setCameraNotice(null)}
+              aria-label="Dismiss camera message"
+              className="p-0.5 text-amber-300/80 hover:text-amber-100 cursor-pointer"
+            >
+              <X className="w-2.5 h-2.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -933,41 +1116,110 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
       ) : (
         /* Dual TX / RX Frame Monitors */
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 flex-1 min-h-0">
-          {/* TX Composer Frame (Supports Drag & Drop from Pictures) */}
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragOver(true);
-            }}
-            onDragLeave={() => setIsDragOver(false)}
-            onDrop={handleDropOnTx}
-            className={`rounded border p-1.5 flex flex-col items-center justify-between gap-1 transition-colors ${
-              isDragOver
-                ? 'border-amber-400 bg-amber-500/10'
-                : 'border-[#1c2c40] bg-[#050a11]'
-            }`}
-          >
-            <div className="w-full flex items-center justify-between text-[9.5px] font-mono-tabular text-slate-400">
-              <span className="flex items-center gap-1 text-sky-300 font-semibold truncate">
-                <ImageIcon className="w-3 h-3 shrink-0" /> TX · {activePictureLabel}
-              </span>
-              <span className="shrink-0">VIS {modeSpec.visCode} · {SSTV_WIDTH}×{SSTV_HEIGHT}</span>
+          {/* TX Composer Frame (Live Camera Viewfinder OR TX Image Canvas with Drag & Drop) */}
+          {cameraOpen ? (
+            <div
+              data-testid="sstv-camera-viewfinder"
+              className="rounded border border-emerald-400/60 bg-[#050c12] p-1.5 flex flex-col items-center justify-between gap-1"
+            >
+              <div className="w-full flex items-center justify-between text-[9.5px] font-mono-tabular">
+                <span className="flex items-center gap-1 text-emerald-300 font-semibold">
+                  <Camera className="w-3 h-3" /> Live Camera
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="sstv-camera-switch-button"
+                    onClick={handleSwitchCamera}
+                    disabled={capturingCam}
+                    className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#24364d] hover:border-sky-400 text-[8.5px] text-slate-200 cursor-pointer disabled:opacity-40"
+                    title="Switch camera"
+                  >
+                    <SwitchCamera className="w-2.5 h-2.5" />
+                    <span>Flip</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeCamera}
+                    aria-label="Close live camera"
+                    className="p-0.5 rounded border border-[#24364d] hover:border-rose-400 text-slate-300 hover:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative w-[136px] h-[94px] rounded border border-emerald-400/50 bg-black overflow-hidden flex items-center justify-center">
+                <video
+                  ref={cameraVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="w-full h-full object-cover"
+                />
+                {!cameraReady && (
+                  <div className="absolute inset-0 bg-slate-950/80 flex items-center justify-center text-[9px] font-mono-tabular text-sky-300">
+                    Starting camera...
+                  </div>
+                )}
+              </div>
+
+              <div className="w-full flex items-center justify-between gap-1 text-[9px] font-mono-tabular">
+                <button
+                  type="button"
+                  data-testid="sstv-camera-snap-button"
+                  disabled={!cameraReady}
+                  onClick={handleCaptureCameraFrame}
+                  className="flex-1 flex items-center justify-center gap-1 px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-40"
+                >
+                  <Camera className="w-2.5 h-2.5" />
+                  <span>Snap TX Frame</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={closeCamera}
+                  className="px-1.5 py-0.5 rounded border border-[#24364d] hover:border-slate-400 text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
-            <canvas
-              ref={sstvTxCanvasRef}
-              width={SSTV_WIDTH}
-              height={SSTV_HEIGHT}
-              data-testid="sstv-tx-canvas"
-              onClick={() => fileInputRef.current?.click()}
-              title="Click to choose an image from Pictures or drag-and-drop an image here"
-              className="w-[136px] h-[94px] rounded border border-[#24364d] bg-black cursor-pointer"
-              style={{ imageRendering: 'pixelated' }}
-            />
-            <div className="w-full text-[9px] font-mono-tabular text-slate-400 flex justify-between">
-              <span>{modeSpec.channelOrder} · Drop or click image</span>
-              <span>{(modeSpec.txSweepMs / 1000).toFixed(1)}s</span>
+          ) : (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={handleDropOnTx}
+              className={`rounded border p-1.5 flex flex-col items-center justify-between gap-1 transition-colors ${
+                isDragOver
+                  ? 'border-amber-400 bg-amber-500/10'
+                  : 'border-[#1c2c40] bg-[#050a11]'
+              }`}
+            >
+              <div className="w-full flex items-center justify-between text-[9.5px] font-mono-tabular text-slate-400">
+                <span className="flex items-center gap-1 text-sky-300 font-semibold truncate">
+                  <ImageIcon className="w-3 h-3 shrink-0" /> TX · {activePictureLabel}
+                </span>
+                <span className="shrink-0">VIS {modeSpec.visCode} · {SSTV_WIDTH}×{SSTV_HEIGHT}</span>
+              </div>
+              <canvas
+                ref={sstvTxCanvasRef}
+                width={SSTV_WIDTH}
+                height={SSTV_HEIGHT}
+                data-testid="sstv-tx-canvas"
+                onClick={() => fileInputRef.current?.click()}
+                title="Click to choose an image from Pictures or drag-and-drop an image here"
+                className="w-[136px] h-[94px] rounded border border-[#24364d] bg-black cursor-pointer"
+                style={{ imageRendering: 'pixelated' }}
+              />
+              <div className="w-full text-[9px] font-mono-tabular text-slate-400 flex justify-between">
+                <span>{modeSpec.channelOrder} · Drop or click image</span>
+                <span>{(modeSpec.txSweepMs / 1000).toFixed(1)}s</span>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* RX Demodulator Monitor */}
           <div className="rounded border border-[#1c2c40] bg-[#050a11] p-1.5 flex flex-col items-center justify-between gap-1">

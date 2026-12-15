@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, Clock, IdCard, Power, Radio, Settings, ShieldCheck, Users, Waves } from 'lucide-react';
+import { resolveAudioButtonState } from '../radio/pttController';
 import { GroupOption, PropagationConditions, ServerOption } from '../types/radio';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export const SERVER_OPTIONS: ServerOption[] = [
   { id: 'global', label: 'Global Mesh', region: 'Anycast' },
@@ -26,6 +28,7 @@ interface HeaderBarProps {
   peerCount: number;
   propagation: PropagationConditions;
   audioEnabled: boolean;
+  audioRunning: boolean;
   isPoweredOn: boolean;
   onTogglePower: () => void;
   onToggleAudio: () => void;
@@ -46,6 +49,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   peerCount,
   propagation,
   audioEnabled,
+  audioRunning,
   isPoweredOn,
   onTogglePower,
   onToggleAudio,
@@ -91,7 +95,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, []);
 
   return (
-    <header className="flex flex-wrap landscape:flex-nowrap xl:flex-nowrap items-center justify-between gap-1.5 px-2 py-1 border-b border-[#1c2b3d] bg-[#090e16]/95">
+    <header className="flex flex-wrap landscape:flex-nowrap xl:flex-nowrap items-center justify-between gap-2 px-2 py-1 border-b border-[#1c2b3d] bg-[#090e16]/95">
       {/* Left Brand + Power Switch */}
       <div className="flex items-center gap-1.5 shrink-0">
         <button
@@ -111,7 +115,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <span>{isPoweredOn ? 'ON' : 'OFF'}</span>
         </button>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           <div
             className={`w-5 h-5 rounded border flex items-center justify-center transition-colors shrink-0 ${
               isPoweredOn
@@ -121,7 +125,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           >
             <Radio className="w-3 h-3" />
           </div>
-          <h1 className="font-display text-xs sm:text-sm font-bold tracking-wider uppercase whitespace-nowrap">
+          <h1 className="font-display text-xs font-bold tracking-wider uppercase whitespace-nowrap">
             <span className={isPoweredOn ? 'text-slate-100' : 'text-slate-500'}>AURORA </span>
             <span className={isPoweredOn ? 'text-sky-400' : 'text-slate-600'}>100W SDR</span>
           </h1>
@@ -130,26 +134,44 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
       {/* Right Controls */}
       <div className="flex flex-wrap landscape:flex-nowrap xl:flex-nowrap items-center justify-end gap-1 min-w-0">
-        <button
-          type="button"
-          onClick={onToggleAudio}
-          disabled={!isPoweredOn}
-          className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-            !isPoweredOn
-              ? 'bg-[#0b1018] border-[#1b2736] text-slate-600 cursor-not-allowed'
-              : audioEnabled
-              ? 'bg-sky-500/15 border-sky-400/60 text-sky-300 cursor-pointer'
-              : 'bg-[#0f1724] border-[#25374d] text-slate-300 hover:border-sky-400/50 hover:text-white cursor-pointer'
-          }`}
-          aria-pressed={audioEnabled && isPoweredOn}
-          title="Enable or mute SDR receiver & VOIP speaker audio"
-        >
-          {!isPoweredOn ? 'Audio: Off' : audioEnabled ? 'Audio: On' : 'Audio: Muted'}
-        </button>
+        {(() => {
+          const audioBtnState = resolveAudioButtonState(isPoweredOn, audioEnabled, audioRunning);
+          return (
+            <button
+              type="button"
+              onClick={onToggleAudio}
+              disabled={!isPoweredOn}
+              data-testid="audio-toggle-button"
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                audioBtnState === 'off'
+                  ? 'bg-[#0b1018] border-[#1b2736] text-slate-600 cursor-not-allowed'
+                  : audioBtnState === 'needs-gesture'
+                  ? 'bg-amber-500/20 border-amber-400/80 text-amber-200 hover:bg-amber-500/30 cursor-pointer'
+                  : audioBtnState === 'on'
+                  ? 'bg-sky-500/15 border-sky-400/60 text-sky-300 cursor-pointer'
+                  : 'bg-[#0f1724] border-[#25374d] text-slate-300 hover:border-sky-400/50 hover:text-white cursor-pointer'
+              }`}
+              aria-pressed={audioBtnState === 'on'}
+              title={
+                audioBtnState === 'needs-gesture'
+                  ? 'Radio is ON — click here or anywhere on the console to start browser speaker audio'
+                  : 'Enable or mute SDR receiver & VOIP speaker audio'
+              }
+            >
+              {audioBtnState === 'off'
+                ? 'Audio: Off'
+                : audioBtnState === 'needs-gesture'
+                ? 'Start Audio'
+                : audioBtnState === 'on'
+                ? 'Audio: On'
+                : 'Audio: Muted'}
+            </button>
+          );
+        })()}
 
         <div
           data-testid="utc-clock"
-          className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] font-mono-tabular text-[10.5px] text-sky-300 whitespace-nowrap shrink-0"
+          className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] font-mono-tabular text-[10px] text-sky-300 whitespace-nowrap shrink-0"
           title="Coordinated Universal Time (UTC)"
         >
           <Clock className="w-3 h-3 text-sky-400 shrink-0" aria-hidden="true" />
@@ -157,7 +179,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
 
         <div
-          className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] text-[10.5px] text-slate-200 whitespace-nowrap shrink-0"
+          className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] text-[10px] text-slate-200 whitespace-nowrap shrink-0"
           title={`${peerCount} operator(s) online in room`}
         >
           <span className={`w-1.5 h-1.5 rounded-full ${statusColor}`} aria-hidden="true" />
@@ -173,7 +195,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           id="header-server-select"
           value={serverId}
           onChange={(e) => onChangeServer(e.target.value)}
-          className="max-w-[92px] px-1 py-0.5 rounded border border-[#23344a] bg-[#0e1623] text-[10.5px] text-slate-200 focus:outline-none focus:border-sky-400 cursor-pointer truncate"
+          className="max-w-[82px] px-1 py-0.5 rounded border border-[#23344a] bg-[#0e1623] text-[10px] text-slate-200 focus:outline-none focus:border-sky-400 cursor-pointer truncate"
           aria-label="Select VOIP Server"
         >
           {SERVER_OPTIONS.map((srv) => (
@@ -192,7 +214,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             id="header-group-select"
             value={groupId}
             onChange={(e) => onChangeGroup(e.target.value)}
-            className="max-w-[94px] bg-transparent text-[10.5px] text-slate-200 focus:outline-none cursor-pointer truncate"
+            className="max-w-[82px] bg-transparent text-[10px] text-slate-200 focus:outline-none cursor-pointer truncate"
             aria-label="Select Radio Group"
           >
             {GROUP_OPTIONS.map((grp) => (
@@ -223,7 +245,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           title="Get HR Call Sign (Non-Hams) or Register Licensed Amateur Call Sign"
         >
           <IdCard className="w-3 h-3" aria-hidden="true" />
-          <span>HR / Call</span>
+          <span>Register</span>
         </button>
 
         <button
@@ -235,6 +257,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <BookOpen className="w-3 h-3" aria-hidden="true" />
           <span>Learn</span>
         </button>
+
+        <PWAInstallButton />
 
         <button
           type="button"

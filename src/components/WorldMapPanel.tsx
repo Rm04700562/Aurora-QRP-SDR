@@ -70,9 +70,21 @@ export const WorldMapPanel: React.FC<WorldMapPanelProps> = ({
 
   const handleMapClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!isRotatable || !onSetRotorTarget) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const svg = e.currentTarget;
+    let svgX: number;
+    let svgY: number;
+    const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+    if (ctm && typeof DOMPoint !== 'undefined') {
+      const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
+      svgX = pt.x;
+      svgY = pt.y;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      svgX = ((e.clientX - rect.left) / rect.width) * 360;
+      svgY = ((e.clientY - rect.top) / rect.height) * 180;
+    }
+    const relX = Math.max(0, Math.min(1, svgX / 360));
+    const relY = Math.max(0, Math.min(1, svgY / 180));
     const lon = relX * 360 - 180;
     const lat = 90 - relY * 180;
     onSetRotorTarget(calculateBearingDeg(qth, { lat, lon }));
@@ -83,8 +95,9 @@ export const WorldMapPanel: React.FC<WorldMapPanelProps> = ({
       <div className="relative rounded overflow-hidden border border-[#1d2e42] bg-[#07101c]">
         <svg
           viewBox="0 0 360 180"
+          preserveAspectRatio="xMidYMid meet"
           onClick={handleMapClick}
-          className={`w-full h-[48px] block ${isRotatable ? 'cursor-crosshair' : 'cursor-default'}`}
+          className={`w-full h-[92px] sm:h-[104px] landscape:h-[88px] lg:h-[108px] block ${isRotatable ? 'cursor-crosshair' : 'cursor-default'}`}
           aria-label={
             isRotatable
               ? 'QTH World Map and Beam Heading. Click anywhere or on a station to aim rotator.'

@@ -1,9 +1,15 @@
 import React, { useRef, useState } from 'react';
+import {
+  DIGITAL_MODE_BUTTONS,
+  DigitalModeSwitchId,
+  isDigitalModeSwitchId,
+  resolveActiveDigitalModeId,
+  VOICE_MODE_BUTTONS,
+} from '../radio/modeControls';
 import { formatFrequencyMhz } from '../radio/physics';
-import { RadioMode, StepSizeHz, TuneSpeed } from '../types/radio';
+import { RadioMode, StepSizeHz, TuneSpeed, WorkspaceModuleTab } from '../types/radio';
 import { computeWheelStepDirection } from '../utils/browserCompat';
 
-const MODES: RadioMode[] = ['LSB', 'USB', 'CW', 'AM', 'FM', 'RTTY', 'SSTV', 'FT8', 'DIGITAL'];
 const STEP_OPTIONS: StepSizeHz[] = [1, 10, 100, 1000, 5000];
 const TUNE_SPEEDS: TuneSpeed[] = ['Fine', 'Fast', 'Memory'];
 
@@ -14,7 +20,9 @@ interface VfoDeckProps {
   frequencyHz: number;
   onTuneDelta: (deltaHz: number) => void;
   mode: RadioMode;
+  activeModuleTab?: WorkspaceModuleTab;
   onSelectMode: (mode: RadioMode) => void;
+  onSelectDigitalMode?: (digitalMode: DigitalModeSwitchId) => void;
   isTransmitting: boolean;
   ritHz: number;
   xitHz: number;
@@ -36,7 +44,9 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
   frequencyHz,
   onTuneDelta,
   mode,
+  activeModuleTab,
   onSelectMode,
+  onSelectDigitalMode,
   isTransmitting,
   ritHz,
   xitHz,
@@ -52,6 +62,16 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
 }) => {
   const [dialAngle, setDialAngle] = useState(0);
   const lastAngleRef = useRef<number | null>(null);
+
+  const activeDigitalId = resolveActiveDigitalModeId(mode, activeModuleTab);
+  const selectDigital = (digitalId: DigitalModeSwitchId) => {
+    if (onSelectDigitalMode) {
+      onSelectDigitalMode(digitalId);
+      return;
+    }
+    const spec = DIGITAL_MODE_BUTTONS.find((item) => item.id === digitalId);
+    onSelectMode(spec?.radioMode ?? 'DIGITAL');
+  };
 
   const formatted = formatFrequencyMhz(frequencyHz);
   const [mhzPart, khzPart, hzPart] = isPoweredOn ? formatted.split('.') : ['---', '---', '---'];
@@ -130,15 +150,31 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
           </label>
           <select
             id="vfo-quick-mode"
-            value={mode}
-            onChange={(e) => onSelectMode(e.target.value as RadioMode)}
+            value={activeDigitalId ?? mode}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (isDigitalModeSwitchId(val)) {
+                selectDigital(val);
+              } else {
+                onSelectMode(val as RadioMode);
+              }
+            }}
             className="px-2 py-0.5 rounded border border-[#24364d] bg-[#0a1019] text-[11px] font-mono-tabular text-slate-200 focus:outline-none focus:border-sky-400 cursor-pointer"
           >
-            {MODES.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
+            <optgroup label="Voice">
+              {VOICE_MODE_BUTTONS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Digital Modes">
+              {DIGITAL_MODE_BUTTONS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </div>
 
@@ -346,26 +382,75 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
         </div>
       </div>
 
-      {/* Mode Selector Bar */}
-      <div className="grid grid-cols-5 landscape:grid-cols-9 sm:grid-cols-9 gap-1">
-        {MODES.map((m) => {
-          const active = mode === m;
-          return (
-            <button
-              key={m}
-              type="button"
-              onClick={() => onSelectMode(m)}
-              className={`py-0.5 rounded text-[10.5px] font-display font-semibold tracking-wider transition-colors cursor-pointer whitespace-nowrap ${
-                active
-                  ? 'bg-sky-500 text-slate-950 shadow-[0_0_10px_rgba(34,184,255,0.4)]'
-                  : 'bg-[#0a111b] border border-[#1f3045] text-slate-300 hover:border-sky-400/50 hover:text-white'
-              }`}
-              aria-pressed={active}
-            >
-              {m}
-            </button>
-          );
-        })}
+      {/* Separated Voice Modes & Digital Modes Switch Banks (Two Dedicated Lines) */}
+      <div className="flex flex-col gap-1 pt-0.5 border-t border-[#182638]">
+        {/* Line 1: Voice / Analog Mode Switches */}
+        <div
+          data-testid="voice-mode-switches"
+          role="group"
+          aria-label="Voice Modes"
+          className="flex items-center gap-1.5 rounded border border-[#1a293d] bg-[#080e17] px-1.5 py-0.5"
+        >
+          <span className="w-[74px] shrink-0 text-[9px] font-display font-semibold uppercase tracking-wider text-slate-400 whitespace-nowrap">
+            Voice
+          </span>
+          <div className="grid grid-cols-4 gap-1 flex-1">
+            {VOICE_MODE_BUTTONS.map((m) => {
+              const active = activeDigitalId === null && mode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`voice-mode-btn-${m.id}`}
+                  onClick={() => onSelectMode(m.id)}
+                  title={m.title}
+                  className={`py-0.5 px-1 rounded text-[10.5px] font-display font-semibold tracking-wider border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-sky-500 border-sky-400 text-slate-950 shadow-[0_0_10px_rgba(34,184,255,0.4)]'
+                      : 'bg-[#0b121c] border-[#1f3045] text-slate-300 hover:border-sky-400/50 hover:text-white'
+                  }`}
+                  aria-pressed={active}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Line 2: Dedicated Digital Mode Switches (All Digital Modes) */}
+        <div
+          data-testid="digital-mode-switches"
+          role="group"
+          aria-label="Digital Modes"
+          className="flex items-center gap-1.5 rounded border border-emerald-500/25 bg-[#07111a] px-1.5 py-0.5"
+        >
+          <span className="w-[74px] shrink-0 text-[9px] font-display font-semibold uppercase tracking-wider text-emerald-300 whitespace-nowrap">
+            Digital Modes
+          </span>
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 flex-1">
+            {DIGITAL_MODE_BUTTONS.map((m) => {
+              const active = activeDigitalId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`digital-mode-btn-${m.id}`}
+                  onClick={() => selectDigital(m.id)}
+                  title={m.title}
+                  className={`py-0.5 px-1 rounded text-[10px] font-display font-semibold tracking-wider border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-emerald-400 border-emerald-300 text-slate-950 shadow-[0_0_10px_rgba(52,211,153,0.4)]'
+                      : 'bg-[#0b141e] border-[#1e3545] text-slate-200 hover:border-emerald-400/60 hover:text-white'
+                  }`}
+                  aria-pressed={active}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* VFO Tuning Steps & Dial Speed */}

@@ -9,6 +9,7 @@ import {
   getSubsolarPoint,
   maidenheadFromLatLon,
   PropagationRating,
+  ssnFromSfi,
 } from '../radio/physics';
 import { BandId, PropagationConditions, QthLocation } from '../types/radio';
 
@@ -16,6 +17,7 @@ interface PropagationWorldMapProps {
   band: BandId;
   propagation: PropagationConditions;
   qth: QthLocation;
+  txPowerW?: number;
   variant?: 'compact' | 'expanded';
   onOpenPropagation?: () => void;
   onOpenExpandedMap?: () => void;
@@ -79,12 +81,15 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
   band,
   propagation,
   qth,
+  txPowerW = 100,
   variant = 'compact',
   onOpenPropagation,
   onOpenExpandedMap,
   onRefreshHourly,
   isRefreshingHourly = false,
 }) => {
+  const effectiveSsn = propagation.ssn ?? ssnFromSfi(propagation.sfi);
+
   const cells = useMemo(() => {
     const cellW = 360 / LON_COLS;
     const cellH = 180 / LAT_ROWS;
@@ -97,7 +102,10 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
       fill: string;
       rating: PropagationRating;
       mufMhz: number;
+      fotMhz: number;
       lufMhz: number;
+      snrDb: number;
+      takeoffAngleDeg: number;
       reliabilityPct: number;
       modeLabel: string;
     }> = [];
@@ -106,7 +114,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
       const lat = 90 - (r + 0.5) * (180 / LAT_ROWS);
       for (let c = 0; c < LON_COLS; c++) {
         const lon = -180 + (c + 0.5) * (360 / LON_COLS);
-        const ev = evaluateVoacapCoverageFromQth(qth, lat, lon, band, propagation);
+        const ev = evaluateVoacapCoverageFromQth(qth, lat, lon, band, propagation, txPowerW);
         items.push({
           key: `${r}-${c}`,
           x: c * cellW,
@@ -116,14 +124,17 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
           fill: RATING_COLORS[ev.rating].fill,
           rating: ev.rating,
           mufMhz: ev.mufMhz,
+          fotMhz: ev.fotMhz,
           lufMhz: ev.lufMhz,
+          snrDb: ev.snrDb,
+          takeoffAngleDeg: ev.takeoffAngleDeg,
           reliabilityPct: ev.reliabilityPct,
           modeLabel: ev.modeLabel,
         });
       }
     }
     return items;
-  }, [band, propagation, qth]);
+  }, [band, propagation, qth, txPowerW]);
 
   const worldRegions = useMemo(() => {
     if (variant !== 'expanded') return [];
@@ -132,7 +143,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
         bandId: band,
         txQth: qth,
         rxQth: { lat: reg.lat, lon: reg.lon, grid: maidenheadFromLatLon(reg.lat, reg.lon) },
-        powerW: 15,
+        powerW: txPowerW,
         conditions: propagation,
       });
       return {
@@ -141,11 +152,14 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
         reliabilityPct: path.reliabilityPct,
         circuitOpen: path.circuitOpen,
         pathMufMhz: path.mufMhz,
+        pathFotMhz: path.fotMhz,
         pathLufMhz: path.lufMhz,
+        snrDb: path.snrDb,
+        takeoffAngleDeg: path.takeoffAngleDeg,
         modeLabel: path.modeLabel,
       };
     });
-  }, [variant, propagation, band, qth]);
+  }, [variant, propagation, band, qth, txPowerW]);
 
   const subsolarPt = useMemo(() => {
     const pt = getSubsolarPoint(propagation.utcHour, propagation.timestampMs);
@@ -189,7 +203,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
           fillOpacity={0.5}
         >
           <title>
-            {`VOACAP ${cell.rating} (${cell.reliabilityPct}% REL) · MUF ${cell.mufMhz} / LUF ${cell.lufMhz} MHz · ${cell.modeLabel}`}
+            {`VOACAP ${cell.rating} (${cell.reliabilityPct}% REL) · MUF ${cell.mufMhz} / FOT ${cell.fotMhz} / LUF ${cell.lufMhz} MHz · SNR ${cell.snrDb} dB · TOA ${cell.takeoffAngleDeg}° · ${cell.modeLabel}`}
           </title>
         </rect>
       ))}
@@ -265,7 +279,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
               VOACAP Prop · {band} from {qth.grid}
             </span>
             <span className="px-1.5 py-0.5 rounded border border-sky-400/40 bg-sky-500/10 font-mono-tabular text-[9.5px] text-sky-300 shrink-0">
-              SFI {propagation.sfi} · K{propagation.kIndex} · 1h
+              SFI {propagation.sfi} · SSN {effectiveSsn} · K{propagation.kIndex} · 1h
             </span>
           </div>
 
@@ -315,7 +329,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
               <div
                 key={reg.id}
                 className={`rounded border px-1 py-0.5 text-center leading-tight ${style.badgeClass}`}
-                title={`${qth.grid} → ${reg.name} (${band}): VOACAP ${rating} · ${reg.reliabilityPct}% REL · MUF ${reg.pathMufMhz} / LUF ${reg.pathLufMhz} MHz (${reg.modeLabel})`}
+                title={`${qth.grid} → ${reg.name} (${band} @ ${Math.round(txPowerW)}W): VOACAP ${rating} · ${reg.reliabilityPct}% REL · MUF ${reg.pathMufMhz} / FOT ${reg.pathFotMhz} / LUF ${reg.pathLufMhz} MHz · SNR ${reg.snrDb} dB · TOA ${reg.takeoffAngleDeg}° (${reg.modeLabel})`}
               >
                 <div className="text-[8.5px] font-display font-semibold text-slate-100 truncate">
                   {reg.shortName}
