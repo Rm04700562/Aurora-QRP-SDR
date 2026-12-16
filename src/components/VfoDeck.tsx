@@ -4,6 +4,7 @@ import {
   DigitalModeSwitchId,
   isDigitalModeSwitchId,
   resolveActiveDigitalModeId,
+  TeleprinterVariant,
   VOICE_MODE_BUTTONS,
 } from '../radio/modeControls';
 import { formatFrequencyMhz } from '../radio/physics';
@@ -21,6 +22,7 @@ interface VfoDeckProps {
   onTuneDelta: (deltaHz: number) => void;
   mode: RadioMode;
   activeModuleTab?: WorkspaceModuleTab;
+  teleprinterVariant?: TeleprinterVariant;
   onSelectMode: (mode: RadioMode) => void;
   onSelectDigitalMode?: (digitalMode: DigitalModeSwitchId) => void;
   isTransmitting: boolean;
@@ -45,6 +47,7 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
   onTuneDelta,
   mode,
   activeModuleTab,
+  teleprinterVariant,
   onSelectMode,
   onSelectDigitalMode,
   isTransmitting,
@@ -63,7 +66,7 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
   const [dialAngle, setDialAngle] = useState(0);
   const lastAngleRef = useRef<number | null>(null);
 
-  const activeDigitalId = resolveActiveDigitalModeId(mode, activeModuleTab);
+  const activeDigitalId = resolveActiveDigitalModeId(mode, activeModuleTab, teleprinterVariant);
   const selectDigital = (digitalId: DigitalModeSwitchId) => {
     if (onSelectDigitalMode) {
       onSelectDigitalMode(digitalId);
@@ -208,7 +211,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                 type="button"
                 onClick={onSwapVfo}
                 className="px-1.5 py-0.5 rounded text-[9.5px] font-mono-tabular bg-[#0c1420] border border-[#23344a] text-slate-300 hover:border-sky-400/50 cursor-pointer"
-                title="Swap VFO A and VFO B frequencies"
               >
                 A↔B
               </button>
@@ -223,7 +225,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                   onTuneDelta(-stepHz * speedMultiplier);
                 }}
                 aria-label="Tune Frequency Down"
-                title={`Tune down ${stepHz * speedMultiplier} Hz`}
                 className="w-6 h-6 rounded border border-[#23344a] bg-[#0c1420] hover:border-sky-400/60 hover:text-white text-slate-300 font-mono-tabular text-sm leading-none flex items-center justify-center cursor-pointer shrink-0"
               >
                 −
@@ -234,7 +235,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                 className={`font-mono-tabular text-xl sm:text-[24px] font-bold tracking-tight leading-none select-none cursor-ns-resize flex items-baseline ${
                   isPoweredOn ? 'text-sky-400 cyan-readout-glow' : 'text-slate-600'
                 }`}
-                title="Scroll mouse wheel, tap −/+ buttons, or click digit groups to tune"
                 data-testid="vfo-frequency-readout"
               >
                 <button
@@ -245,7 +245,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                     onTuneDelta(-100_000);
                   }}
                   className="hover:text-sky-200 transition-colors cursor-pointer"
-                  title="Click +100 kHz / Right-click -100 kHz"
                 >
                   {mhzPart}
                 </button>
@@ -258,7 +257,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                     onTuneDelta(-1_000);
                   }}
                   className="hover:text-sky-200 transition-colors cursor-pointer"
-                  title="Click +1 kHz / Right-click -1 kHz"
                 >
                   {khzPart}
                 </button>
@@ -271,7 +269,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                     onTuneDelta(-stepHz);
                   }}
                   className="text-sky-300 hover:text-white transition-colors cursor-pointer"
-                  title={`Click +${stepHz} Hz / Right-click -${stepHz} Hz`}
                 >
                   {hzPart}
                 </button>
@@ -285,7 +282,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                   onTuneDelta(stepHz * speedMultiplier);
                 }}
                 aria-label="Tune Frequency Up"
-                title={`Tune up ${stepHz * speedMultiplier} Hz`}
                 className="w-6 h-6 rounded border border-[#23344a] bg-[#0c1420] hover:border-sky-400/60 hover:text-white text-slate-300 font-mono-tabular text-sm leading-none flex items-center justify-center cursor-pointer shrink-0"
               >
                 +
@@ -319,7 +315,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
               }
             }}
             className="touch-hold-control w-[40px] h-[40px] rounded-full border-2 border-[#394f69] bg-gradient-to-br from-[#2e3e52] via-[#131c28] to-[#0a0f17] shadow-[0_0_12px_rgba(34,184,255,0.22),inset_0_2px_4px_rgba(255,255,255,0.12)] flex items-center justify-center relative cursor-grab active:cursor-grabbing select-none shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-            title="Spin or scroll wheel to tune VFO frequency"
           >
             <div
               className="w-[30px] h-[30px] rounded-full border border-[#1d2c3f] bg-gradient-to-b from-[#1e2a39] to-[#0d141e] relative"
@@ -403,7 +398,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                   type="button"
                   data-testid={`voice-mode-btn-${m.id}`}
                   onClick={() => onSelectMode(m.id)}
-                  title={m.title}
                   className={`py-0.5 px-1 rounded text-[10.5px] font-display font-semibold tracking-wider border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-sky-500 border-sky-400 text-slate-950 shadow-[0_0_10px_rgba(34,184,255,0.4)]'
@@ -437,7 +431,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                   type="button"
                   data-testid={`digital-mode-btn-${m.id}`}
                   onClick={() => selectDigital(m.id)}
-                  title={m.title}
                   className={`py-0.5 px-1 rounded text-[10px] font-display font-semibold tracking-wider border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-emerald-400 border-emerald-300 text-slate-950 shadow-[0_0_10px_rgba(52,211,153,0.4)]'
@@ -473,7 +466,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                 onClick={() => onChangeStepHz(hz)}
                 aria-pressed={active}
                 aria-label={`Step ${fullLabel}`}
-                title={`Set VFO tuning step to ${fullLabel}`}
                 className={`px-1.5 py-0.5 rounded text-[10px] font-mono-tabular border transition-colors cursor-pointer ${
                   active
                     ? 'bg-sky-500 border-sky-400 text-slate-950 font-bold'
@@ -500,7 +492,6 @@ export const VfoDeck: React.FC<VfoDeckProps> = ({
                 onClick={() => onChangeTuneSpeed(speed)}
                 aria-pressed={active}
                 aria-label={`Tune ${speed}`}
-                title={`${speed} VFO dial speed`}
                 className={`px-1.5 py-0.5 rounded text-[10px] font-display uppercase tracking-wide border transition-colors cursor-pointer ${
                   active
                     ? 'bg-sky-500 border-sky-400 text-slate-950 font-bold'

@@ -1,16 +1,19 @@
 import React, { useMemo } from 'react';
 import { Globe2, RefreshCw, Sparkles, SunMedium, X } from 'lucide-react';
 import {
+  applyPropagationPreset,
   BANDS,
+  computeSwr,
   evaluateAllWorldRegions,
   evaluateBandCondition,
-  evaluateVoacapPath,
-  maidenheadFromLatLon,
+  evaluateVoacapCoverageFromQth,
+  getDr2wBandStyle,
+  isLiveDr2wActive,
   PROPAGATION_PRESETS,
   PropagationRating,
   ssnFromSfi,
 } from '../radio/physics';
-import { BandId, PropagationConditions, QthLocation } from '../types/radio';
+import { AntennaId, BandId, PropagationConditions, QthLocation } from '../types/radio';
 import { RotaryKnob } from './RotaryKnob';
 
 interface PropagationModalProps {
@@ -18,6 +21,12 @@ interface PropagationModalProps {
   conditions: PropagationConditions;
   qth?: QthLocation;
   txPowerW?: number;
+  antennaId?: AntennaId;
+  rotorHeadingDeg?: number;
+  activeBand?: BandId;
+  currentSwr?: number;
+  bandConditionsByBand?: Record<BandId, ReturnType<typeof evaluateBandCondition>>;
+  bandPowerByBand?: Record<BandId, number>;
   onChange: (next: PropagationConditions) => void;
   onRefreshHourly?: () => void;
   isRefreshingHourly?: boolean;
@@ -37,6 +46,12 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
   conditions,
   qth,
   txPowerW = 100,
+  antennaId,
+  rotorHeadingDeg = 0,
+  activeBand,
+  currentSwr,
+  bandConditionsByBand,
+  bandPowerByBand,
   onChange,
   onRefreshHourly,
   isRefreshingHourly = false,
@@ -57,23 +72,33 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
           fotMhz: number;
           lufMhz: number;
           snrDb: number;
+          dr2wSnrDb: number;
+          dr2wSUnit: string;
+          dr2wModeHint: string;
           modeLabel: string;
         }
       >;
       if (qth) {
-        const targetQth: QthLocation = {
-          lat: reg.lat,
-          lon: reg.lon,
-          grid: maidenheadFromLatLon(reg.lat, reg.lon),
-        };
         for (const b of BANDS) {
-          const ev = evaluateVoacapPath({
-            bandId: b.id,
-            txQth: qth,
-            rxQth: targetQth,
-            powerW: txPowerW,
+          const antennaOpts = antennaId
+            ? {
+                antennaId,
+                rotorHeadingDeg,
+                swr:
+                  b.id === activeBand && typeof currentSwr === 'number'
+                    ? currentSwr
+                    : computeSwr(antennaId, b.id, 0, b.defaultHz),
+              }
+            : undefined;
+          const ev = evaluateVoacapCoverageFromQth(
+            qth,
+            reg.lat,
+            reg.lon,
+            b.id,
             conditions,
-          });
+            bandPowerByBand?.[b.id] ?? txPowerW,
+            antennaOpts
+          );
           voacapByBand[b.id] = {
             rating: ev.rating,
             reliabilityPct: ev.reliabilityPct,
@@ -81,6 +106,9 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
             fotMhz: ev.fotMhz,
             lufMhz: ev.lufMhz,
             snrDb: ev.snrDb,
+            dr2wSnrDb: ev.dr2wSnrDb,
+            dr2wSUnit: ev.dr2wSUnit,
+            dr2wModeHint: ev.dr2wModeHint,
             modeLabel: ev.modeLabel,
           };
         }
@@ -90,16 +118,17 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
         voacapByBand: qth ? voacapByBand : null,
       };
     });
-  }, [open, conditions, qth, txPowerW]);
+  }, [open, conditions, qth, txPowerW, bandPowerByBand, antennaId, rotorHeadingDeg, activeBand, currentSwr]);
 
   if (!open) return null;
 
   const updateField = <K extends keyof PropagationConditions>(key: K, val: PropagationConditions[K]) => {
+    const keepLiveDr2w = key === 'utcHour' && isLiveDr2wActive(conditions);
     onChange({
       ...conditions,
       [key]: val,
       ...(key === 'sfi' ? { ssn: ssnFromSfi(val as number) } : {}),
-      presetName: 'Custom',
+      presetName: keepLiveDr2w ? 'DR2W Live' : 'Custom',
     });
   };
 
@@ -116,10 +145,10 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
             <SunMedium className="w-5 h-5 text-sky-400 shrink-0" aria-hidden="true" />
             <div>
               <h2 id="prop-modal-title" className="font-display text-lg font-bold text-white">
-                VOACAP Global Ionospheric Propagation Studio
+                DR2W DX Propagation Studio (VOACAPL / ITU-R P.533)
               </h2>
               <p className="text-xs text-slate-400">
-                VOACAP ITU-R P.533 · SSN {effectiveSsn} · SFI {conditions.sfi} · K{conditions.kIndex} · A{conditions.aIndex} · Auto-updates hourly at :00 UTC ({conditions.sourceLabel ?? 'Hourly Feed'}
+                DR2W DX Model · SSN {effectiveSsn} · SFI {conditions.sfi} · K{conditions.kIndex} · A{conditions.aIndex} · Auto-updates hourly at :00 UTC ({conditions.sourceLabel ?? 'Hourly Feed'}
                 {conditions.lastUpdatedUtc ? ` · Updated ${conditions.lastUpdatedUtc}` : ''}
                 {conditions.nextUpdateUtc ? ` · Next ${conditions.nextUpdateUtc}` : ''})
               </p>
@@ -156,13 +185,7 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
             <button
               key={preset.name}
               type="button"
-              onClick={() =>
-                onChange({
-                  ...preset.conditions,
-                  utcHour: conditions.utcHour,
-                  timestampMs: conditions.timestampMs,
-                })
-              }
+              onClick={() => onChange(applyPropagationPreset(preset.name, conditions, qth?.lon))}
               className={`px-3 py-1.5 rounded text-xs font-medium border cursor-pointer transition-colors ${
                 conditions.presetName === preset.name
                   ? 'bg-sky-500/20 border-sky-400 text-sky-200'
@@ -216,7 +239,7 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
                       ...conditions,
                       kIndex: k,
                       aIndex: Math.round(Math.pow(2, k * 0.8) * 2),
-                      auroraActive: k >= 6 ? true : conditions.auroraActive,
+                      auroraActive: k >= 6 ? true : k <= 3 ? false : conditions.auroraActive,
                       presetName: 'Custom',
                     });
                   }}
@@ -324,7 +347,7 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
             <h3 className="flex items-center gap-1.5 text-xs font-display font-semibold uppercase tracking-wider text-slate-200">
               <Globe2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
               <span>
-                Worldwide Hourly VOACAP Propagation Matrix {qth ? `(from ${qth.grid} @ ${Math.round(txPowerW)}W)` : ''}
+                Worldwide Hourly DR2W DX Propagation Matrix {qth ? `(from ${qth.grid} @ ${Math.round(txPowerW)}W)` : ''}
               </span>
             </h3>
             <span className="text-[11px] font-mono-tabular text-slate-400">
@@ -339,7 +362,12 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
                   <th className="text-center px-1.5 py-1.5">Solar</th>
                   <th className="text-center px-1.5 py-1.5">MUF</th>
                   {BANDS.map((b) => (
-                    <th key={b.id} className="text-center px-1 py-1.5">
+                    <th
+                      key={b.id}
+                      className={`text-center px-1 py-1.5 ${
+                        b.id === activeBand ? 'text-sky-300 bg-sky-500/15 font-bold' : ''
+                      }`}
+                    >
                       {b.label}
                     </th>
                   ))}
@@ -347,7 +375,8 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
               </thead>
               <tbody>
                 {worldRegions.map((reg) => {
-                  const pathMuf = reg.voacapByBand ? reg.voacapByBand['20m'].mufMhz : reg.localMufMhz;
+                  const mufBand: BandId = activeBand ?? '20m';
+                  const pathMuf = reg.voacapByBand ? reg.voacapByBand[mufBand].mufMhz : reg.localMufMhz;
                   return (
                     <tr key={reg.id} className="border-b border-[#142030] last:border-b-0">
                       <td className="px-2 py-1 text-slate-200 font-medium whitespace-nowrap">{reg.name}</td>
@@ -360,18 +389,16 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
                       {BANDS.map((b) => {
                         const circuit = reg.voacapByBand?.[b.id];
                         const rating = circuit ? circuit.rating : reg.bands[b.id];
-                        const st = CELL_STYLES[rating];
+                        const dr2wStyle = circuit ? getDr2wBandStyle(circuit.dr2wSnrDb, rating) : null;
+                        const fallbackSt = CELL_STYLES[rating];
                         return (
                           <td key={b.id} className="p-0.5 text-center">
                             <span
-                              title={
-                                circuit
-                                  ? `${qth?.grid ?? 'QTH'} → ${reg.name} (${b.label}): VOACAP ${circuit.reliabilityPct}% REL · MUF ${circuit.mufMhz} / FOT ${circuit.fotMhz} / LUF ${circuit.lufMhz} MHz · SNR ${circuit.snrDb} dB · ${circuit.modeLabel}`
-                                  : `${reg.name} (${b.label}): ${rating}`
-                              }
-                              className={`inline-block w-full rounded border px-1 py-0.5 text-[9.5px] font-semibold ${st.badge}`}
+                              className={`inline-block w-full rounded border px-1 py-0.5 text-[9.5px] font-semibold ${
+                                dr2wStyle ? dr2wStyle.badge : fallbackSt.badge
+                              }`}
                             >
-                              {circuit ? `${circuit.reliabilityPct}%` : st.short}
+                              {dr2wStyle ? dr2wStyle.snrLabel : fallbackSt.short}
                             </span>
                           </td>
                         );
@@ -384,23 +411,43 @@ export const PropagationModal: React.FC<PropagationModalProps> = ({
           </div>
         </div>
 
-        {/* Local QTH Band-by-Band Matrix */}
+        {/* Local QTH Band-by-Band DR2W Forecast */}
         <div>
           <h3 className="text-xs font-display font-semibold uppercase tracking-wider text-slate-300 mb-1.5">
-            Station QTH HF Band Forecast {qth ? `(${qth.grid})` : ''}
+            Station QTH DR2W HF Band Forecast {qth ? `(${qth.grid})` : ''}
           </h3>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
             {BANDS.map((b) => {
-              const ev = evaluateBandCondition(b.id, conditions, qth);
-              const badgeColor = CELL_STYLES[ev.rating].badge;
+              const ev =
+                bandConditionsByBand?.[b.id] ??
+                evaluateBandCondition(b.id, conditions, qth, {
+                  powerW: bandPowerByBand?.[b.id] ?? txPowerW,
+                  antennaId,
+                  rotorHeadingDeg,
+                  swr: antennaId
+                    ? b.id === activeBand && typeof currentSwr === 'number'
+                      ? currentSwr
+                      : computeSwr(antennaId, b.id, 0, b.defaultHz)
+                    : undefined,
+                });
+              const dr2wStyle = getDr2wBandStyle(ev.dr2wSnrDb, ev.rating);
+              const isCurrentBand = b.id === activeBand;
               return (
-                <div key={b.id} className={`rounded border px-2 py-1.5 ${badgeColor}`}>
+                <div
+                  key={b.id}
+                  data-testid={`modal-band-forecast-${b.id}`}
+                  data-dr2w-snr-db={ev.dr2wSnrDb}
+                  data-prop-rating={ev.rating}
+                  className={`rounded border px-2 py-1.5 ${dr2wStyle.badge} ${
+                    isCurrentBand ? 'ring-1 ring-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.3)]' : ''
+                  }`}
+                >
                   <div className="flex items-center justify-between text-xs font-semibold">
                     <span className="font-display">{b.label}</span>
-                    <span>{ev.rating}</span>
+                    <span>{dr2wStyle.snrLabel}</span>
                   </div>
                   <div className="text-[9.5px] font-mono-tabular opacity-85 mt-0.5 whitespace-nowrap">
-                    MUF {ev.mufMhz} · {ev.noiseDbm} dBm
+                    {ev.dr2wSUnit} · MUF {ev.mufMhz} · {ev.reliabilityPct}%
                   </div>
                 </div>
               );

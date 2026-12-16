@@ -861,7 +861,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                 ? 'bg-sky-500/25 border-sky-400 text-sky-200'
                 : 'bg-[#0a1019] border-[#24364d] hover:border-sky-400 text-slate-200'
             }`}
-            title="Choose from built-in scenes or your saved Pictures"
           >
             <Images className="w-2.5 h-2.5 text-sky-300" />
             <span>Pictures: {activePictureLabel}</span>
@@ -872,7 +871,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
             data-testid="sstv-browse-pictures-button"
             onClick={() => fileInputRef.current?.click()}
             className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 text-amber-200 cursor-pointer"
-            title="Browse images from your device Pictures / Photos folder"
           >
             <FolderOpen className="w-2.5 h-2.5" />
             <span>From Pictures</span>
@@ -888,7 +886,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                 ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
                 : 'border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-slate-300'
             }`}
-            title={cameraOpen ? 'Close live camera viewfinder' : 'Open live webcam viewfinder to capture TX Frame'}
           >
             <Camera className="w-2.5 h-2.5" />
             <span>{capturingCam ? 'Opening...' : cameraOpen ? 'Close Cam' : 'Cam'}</span>
@@ -929,7 +926,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                 ? 'bg-sky-500/20 border-sky-400/70 text-sky-200'
                 : 'bg-[#0a1019] border-[#24364d] text-slate-400'
             }`}
-            title="Toggle Callsign/Caption text overlay on picture"
           >
             <Tag className="w-2.5 h-2.5" />
             <span>Label</span>
@@ -941,7 +937,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
             data-testid="sstv-loopback-button"
             onClick={handleLoopbackDecode}
             className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500 hover:text-slate-950 text-emerald-200 cursor-pointer disabled:opacity-40"
-            title="Synthesize VIS + 1200 Hz sync + FM pixel tones and demodulate scanlines locally"
           >
             <FlaskConical className="w-2.5 h-2.5" />
             <span>Loopback</span>
@@ -1133,7 +1128,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                     onClick={handleSwitchCamera}
                     disabled={capturingCam}
                     className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#24364d] hover:border-sky-400 text-[8.5px] text-slate-200 cursor-pointer disabled:opacity-40"
-                    title="Switch camera"
                   >
                     <SwitchCamera className="w-2.5 h-2.5" />
                     <span>Flip</span>
@@ -1210,7 +1204,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                 height={SSTV_HEIGHT}
                 data-testid="sstv-tx-canvas"
                 onClick={() => fileInputRef.current?.click()}
-                title="Click to choose an image from Pictures or drag-and-drop an image here"
                 className="w-[136px] h-[94px] rounded border border-[#24364d] bg-black cursor-pointer"
                 style={{ imageRendering: 'pixelated' }}
               />
@@ -1244,7 +1237,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                       onClick={handleUseRxAsTxPicture}
                       data-testid="sstv-use-rx-tx-button"
                       className="px-1 py-0.5 rounded border border-[#24364d] hover:border-sky-400 text-[8.5px] text-amber-300 cursor-pointer"
-                      title="Use this decoded RX image as your TX picture"
                     >
                       →TX
                     </button>
@@ -1253,7 +1245,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                       onClick={handleDownloadRxPng}
                       data-testid="sstv-download-button"
                       className="p-0.5 rounded border border-[#24364d] hover:border-sky-400 text-sky-300 cursor-pointer"
-                      title="Download decoded RX frame as PNG"
                     >
                       <Download className="w-2.5 h-2.5" />
                     </button>
@@ -1306,7 +1297,6 @@ export const SstvModule: React.FC<SstvModuleProps> = ({
                   ? 'border-amber-400 bg-amber-500/15'
                   : 'border-[#213248] bg-[#09101a] hover:border-amber-400/50'
               }`}
-              title={`Select TX picture: ${pic.label}`}
             >
               <img
                 src={pic.dataUrl}

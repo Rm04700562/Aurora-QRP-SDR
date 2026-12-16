@@ -482,3 +482,232 @@ export function normalizeIncomingRxVoipFrame(
 
   return out;
 }
+
+export interface IdleWhiteNoiseInput {
+  isPoweredOn: boolean;
+  rfGainPct: number;
+  noiseReductionPct: number;
+  noiseBlankerPct: number;
+  filterWidthKhz: number;
+  noiseFloorDbm: number;
+  mode: RadioMode;
+  antennaNoiseRejectionDb?: number;
+  kIndex?: number;
+  auroraActive?: boolean;
+  bestSignalInPassband?: boolean;
+  bestSignalSnrDb?: number;
+  liveRxDb?: number | null;
+  randomSample?: number;
+}
+
+/**
+ * Computes the receiver's live idle white-noise (QRN/thermal hiss) level in dBFS (-55..0 dB)
+ * for the VU bar next to Mic while receiving. Uses real Web Audio RX analyser RMS when active,
+ * falling back to a calibrated HF noise-floor envelope responsive to RF Gain, NR, NB, BW, and band.
+ */
+export function computeIdleWhiteNoiseDb(input: IdleWhiteNoiseInput): number {
+  if (!input.isPoweredOn) return -55.0;
+
+  if (
+    typeof input.liveRxDb === 'number' &&
+    Number.isFinite(input.liveRxDb) &&
+    input.liveRxDb > -54.5
+  ) {
+    // Scale live Web Audio rxAnalyser RMS cleanly into a compact idle white-noise floor (~-49..-36 dB)
+    // so idle hiss stays short on the bar while still responding to RF Gain, NR, and strong RX audio
+    const scaled = -49.5 + Math.max(0, (input.liveRxDb + 54) * 0.34);
+    return Number(Math.max(-52, Math.min(-34, scaled)).toFixed(1));
+  }
+
+  const rfPct = Math.max(0, Math.min(100, input.rfGainPct));
+  const nrPct = Math.max(0, Math.min(100, input.noiseReductionPct));
+  const nbPct = Math.max(0, Math.min(100, input.noiseBlankerPct));
+  const rfScale = 0.25 + (rfPct / 100) * 1.1;
+  const nrAttenuation = 1 - (nrPct / 100) * 0.72;
+  const bwFactor = Math.sqrt(Math.max(0.25, Math.min(6, input.filterWidthKhz)) / 2.4);
+  const bandDeltaDb = Math.max(
+    -18,
+    Math.min(20, input.noiseFloorDbm + 105 - (input.antennaNoiseRejectionDb ?? 0))
+  );
+  const bandNoiseFactor = Math.pow(10, bandDeltaDb / 28);
+  const modeBoost =
+    input.mode === 'FM' ? 1.35 : input.mode === 'CW' ? 0.72 : input.mode === 'AM' ? 1.12 : 1.0;
+  const kFactor =
+    1 + Math.max(0, (input.kIndex ?? 2) - 2) * 0.08 + (input.auroraActive ? 0.18 : 0);
+  const agcDuck = input.bestSignalInPassband && (input.bestSignalSnrDb ?? 0) > 10 ? 0.72 : 1.0;
+
+  const baseRms =
+    0.0095 * rfScale * nrAttenuation * bwFactor * bandNoiseFactor * modeBoost * kFactor * agcDuck;
+  const baseDb = 20 * Math.log10(Math.max(0.0005, baseRms));
+
+  const rand =
+    typeof input.randomSample === 'number' && Number.isFinite(input.randomSample)
+      ? Math.max(0, Math.min(1, input.randomSample))
+      : Math.random();
+  const jitterDb = (rand - 0.5) * 3.0;
+  const qrnSpikeDb = rand > 0.88 ? (1 - nbPct / 100) * 2.4 : 0;
+
+  return Number(Math.max(-52, Math.min(-34, baseDb + jitterDb + qrnSpikeDb)).toFixed(1));
+}
+
+export type ActiveDigitalTxMode = 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8' | 'DIGITAL';
+
+export interface TxAudioMeterInput {
+  isPoweredOn: boolean;
+  isTransmitting: boolean;
+  mode: RadioMode;
+  activeDigitalTx?: ActiveDigitalTxMode | null;
+  micEnabled: boolean;
+  liveMicCallbackDb?: number | null;
+  liveTxAnalyserDb?: number | null;
+  txAudioDrive?: number;
+  compressionPct?: number;
+  swr?: number;
+  txPowerW?: number;
+  deliveredPowerW?: number;
+  paActive?: boolean;
+  isTuningAtu?: boolean;
+  toneTelemetry?: {
+    mode: 'IDLE' | ActiveDigitalTxMode;
+    markActive: boolean;
+    freqHz: number;
+  };
+  nowSec: number;
+}
+
+export interface TxAudioMeterOutput {
+  db: number;
+  alcPct: number;
+}
+
+/**
+ * Computes live transmit audio meter level (-55..0 dB) and transceiver ALC % whenever PTT is active,
+ * ATU is tuning, or any digital mode (CW, RTTY, JTTY, SSTV, FT8, DIGITAL) is transmitting.
+ * ALC rests at 0% on receive, pulses cleanly on CW/SSB modulation peaks, scales with TX power and
+ * speech processor compression, and increases proportionally under high-SWR (> 1.6:1) PA foldback.
+ */
+export function computeTxAudioMeterLevel(input: TxAudioMeterInput): TxAudioMeterOutput {
+  if (!input.isPoweredOn || !input.isTransmitting) {
+    return { db: -55.0, alcPct: 0 };
+  }
+
+  const drive = Math.max(0.28, Math.min(1.25, input.txAudioDrive ?? 1.0));
+  const driveOffsetDb = 20 * Math.log10(drive);
+  const compPct = Math.max(0, Math.min(100, input.compressionPct ?? 5));
+  const compBoostDb = compPct * 0.05;
+  const safeSwr = typeof input.swr === 'number' && Number.isFinite(input.swr) ? Math.max(1.0, input.swr) : 1.2;
+  // Real HF transceiver SWR foldback loop drives ALC up whenever VSWR exceeds 1.6:1
+  const swrFoldbackAlc = safeSwr > 1.6 ? Math.min(48, (safeSwr - 1.6) * 14) : 0;
+  const reqPowerW =
+    typeof input.txPowerW === 'number' && Number.isFinite(input.txPowerW)
+      ? Math.max(1, input.txPowerW)
+      : 50;
+  const powerRatio = Math.max(0, Math.min(1, Math.log10(reqPowerW) / 2)); // 1W->0, 10W->0.5, 100W->1.0
+  const powerAlcOffset = (powerRatio - 0.55) * 18 + (input.paActive ? 8 : 0);
+  const compAlcOffset = compPct * 0.22;
+  const t = input.nowSec;
+
+  if (input.isTuningAtu) {
+    const tuneDb = Number((-12.0 + 0.8 * Math.sin(t * 20)).toFixed(1));
+    const tuneAlc = Math.max(18, Math.min(96, Math.round(30 + swrFoldbackAlc * 0.85)));
+    return { db: tuneDb, alcPct: tuneAlc };
+  }
+
+  const callbackDb =
+    typeof input.liveMicCallbackDb === 'number' && Number.isFinite(input.liveMicCallbackDb)
+      ? input.liveMicCallbackDb
+      : null;
+  const analyserDb =
+    typeof input.liveTxAnalyserDb === 'number' && Number.isFinite(input.liveTxAnalyserDb)
+      ? input.liveTxAnalyserDb
+      : null;
+  const liveMeasuredDb = Math.max(callbackDb ?? -55, analyserDb ?? -55);
+
+  const effectiveDigital: ActiveDigitalTxMode | null =
+    input.activeDigitalTx ??
+    (input.mode === 'CW' ||
+    input.mode === 'RTTY' ||
+    input.mode === 'SSTV' ||
+    input.mode === 'FT8' ||
+    input.mode === 'DIGITAL'
+      ? input.mode
+      : null);
+
+  if (effectiveDigital) {
+    const tel = input.toneTelemetry;
+    let digitalDb = -8.0;
+    let cwKeyDown = true;
+    if (effectiveDigital === 'CW') {
+      cwKeyDown = tel && tel.mode === 'CW' ? tel.markActive : Math.sin(t * 9) > -0.2;
+      digitalDb = cwKeyDown ? -5.8 + 1.4 * Math.sin(t * 12) : -34.0;
+    } else if (effectiveDigital === 'RTTY' || effectiveDigital === 'JTTY') {
+      const mark =
+        tel && (tel.mode === 'RTTY' || tel.mode === 'JTTY')
+          ? tel.markActive
+          : Math.sin(t * 18) > 0;
+      digitalDb = (mark ? -6.0 : -9.2) + 1.2 * Math.sin(t * 23);
+    } else if (effectiveDigital === 'FT8' || effectiveDigital === 'DIGITAL') {
+      const ripple = tel?.freqHz ? ((tel.freqHz % 50) / 50) * 2.6 : 0;
+      digitalDb = -7.2 + ripple + 1.1 * Math.sin(t * 16);
+    } else if (effectiveDigital === 'SSTV') {
+      digitalDb = -6.8 + 2.8 * Math.sin(t * 11) + 1.1 * Math.cos(t * 27);
+    }
+
+    const combinedDb = Number(
+      Math.max(-55, Math.min(-0.5, Math.max(digitalDb + driveOffsetDb, liveMeasuredDb))).toFixed(1)
+    );
+    if (effectiveDigital === 'CW' && !cwKeyDown) {
+      return { db: combinedDb, alcPct: 0 };
+    }
+    const baseDigitalAlc = 52 + (combinedDb + 10) * 2.1 + powerAlcOffset + swrFoldbackAlc;
+    const alcPct = Math.max(20, Math.min(100, Math.round(baseDigitalAlc)));
+    return { db: combinedDb, alcPct };
+  }
+
+  // Voice PTT modes: USB, LSB, AM, FM
+  const isCarrierMode = input.mode === 'AM' || input.mode === 'FM';
+  const carrierFloorDb = isCarrierMode
+    ? (input.mode === 'FM' ? -10.5 : -13.5) +
+      driveOffsetDb +
+      1.1 * Math.sin(t * 14) +
+      0.6 * Math.cos(t * 29)
+    : -55;
+
+  // When live microphone audio is present, apply visual VU headroom boost (+6 dB) so speech swings clearly across the bar
+  if (liveMeasuredDb > -48.5) {
+    const boostedMicDb = Math.min(-0.5, liveMeasuredDb + 6.0);
+    const voiceDb = Number(
+      Math.max(-55, Math.min(-0.5, Math.max(boostedMicDb, carrierFloorDb))).toFixed(1)
+    );
+    // Speech-driven SSB ALC stays low on soft syllables, peaks 35-70% on normal speech, and climbs >75% on overdrive/high SWR
+    const speechAlc = Math.max(0, (voiceDb + 34) * 2.15) + compAlcOffset + powerAlcOffset;
+    const carrierMinAlc = isCarrierMode ? 32 + powerAlcOffset * 0.6 : 0;
+    const alcPct = Math.max(
+      0,
+      Math.min(100, Math.round(Math.max(speechAlc, carrierMinAlc) + swrFoldbackAlc))
+    );
+    return { db: voiceDb, alcPct };
+  }
+
+  // Live mic active in quiet room or mic unavailable while PTT is held: clearly show active TX audio above idle noise
+  const fallbackVoiceFloorDb = input.micEnabled
+    ? -26.5 + driveOffsetDb * 0.5 + 2.2 * Math.sin(t * 15) + 1.2 * Math.cos(t * 31)
+    : -14.5 + driveOffsetDb + compBoostDb * 0.6 + 3.2 * Math.sin(t * 13) + 1.8 * Math.cos(t * 27);
+
+  const finalDb = Number(
+    Math.max(-44, Math.min(-1.5, Math.max(carrierFloorDb, fallbackVoiceFloorDb))).toFixed(1)
+  );
+  // In a quiet room on SSB with live mic enabled, zero speech produces minimal SSB ALC (unless SWR foldback or carrier mode)
+  if (input.micEnabled && !isCarrierMode) {
+    const quietSsbAlc = Math.max(0, Math.min(100, Math.round(4 + Math.max(0, (finalDb + 28) * 1.4) + swrFoldbackAlc * 0.25)));
+    return { db: finalDb, alcPct: quietSsbAlc };
+  }
+  const baseVoiceAlc = isCarrierMode
+    ? 38 + (finalDb + 18) * 1.5 + powerAlcOffset + swrFoldbackAlc
+    : Math.max(0, (finalDb + 32) * 2.25) + compAlcOffset + powerAlcOffset + swrFoldbackAlc;
+  const alcPct = Math.max(0, Math.min(100, Math.round(baseVoiceAlc)));
+  return { db: finalDb, alcPct };
+}
+
+
+

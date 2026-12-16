@@ -43,9 +43,13 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
+    if (!open) {
+      setConfirmDeleteId(null);
+    }
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!justOpened) return;
@@ -59,6 +63,7 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
     setRstSent(currentMode === 'CW' || currentMode === 'RTTY' ? '599' : '59');
     setRstRcvd(currentMode === 'CW' || currentMode === 'RTTY' ? '599' : '59');
     setError('');
+    setConfirmDeleteId(null);
   }, [open, suggestedCallsign, suggestedGrid, currentMode, knownStations, callsignRecords]);
 
   if (!open) return null;
@@ -147,7 +152,7 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
                 Station QSO Logbook
               </h2>
               <p className="text-xs text-slate-400">
-                Log two-way radio contacts (QSOs) made over VOIP or practice beacons.
+                Contacts are saved permanently in your logbook until manually removed.
               </p>
             </div>
           </div>
@@ -177,7 +182,8 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 font-mono-tabular">
             <span>
               VFO: <strong className="text-sky-400">{formatFrequencyMhz(currentFrequencyHz)} MHz</strong> ·{' '}
-              {currentBand} · {currentMode} · {currentPowerW.toFixed(1)}W QRP
+              {currentBand} · {currentMode} · {currentPowerW.toFixed(1)}W{' '}
+              {currentPowerW <= 5 ? 'QRP' : currentPowerW > 100 ? 'PA' : 'TX'}
             </span>
             {suggestedCallsign && (
               <button
@@ -320,15 +326,39 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
                     </td>
                     <td className="py-2 px-3 text-slate-300">{q.grid || '—'}</td>
                     <td className="py-2 px-3 text-slate-400 font-sans max-w-[200px] truncate">{q.notes || '—'}</td>
-                    <td className="py-2 px-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => void onDeleteQso(q.id)}
-                        className="p-1 text-slate-400 hover:text-rose-400 cursor-pointer"
-                        aria-label={`Delete QSO with ${q.callsign}`}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                      {confirmDeleteId === q.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              void onDeleteQso(q.id);
+                            }}
+                            className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-sans font-semibold cursor-pointer"
+                            aria-label={`Confirm remove QSO with ${q.callsign}`}
+                          >
+                            Remove
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-0.5 rounded border border-[#24364d] text-slate-300 hover:text-white text-[11px] font-sans cursor-pointer"
+                            aria-label={`Cancel remove QSO with ${q.callsign}`}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(q.id)}
+                          className="p-1 text-slate-400 hover:text-rose-400 cursor-pointer"
+                          aria-label={`Delete QSO with ${q.callsign}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))

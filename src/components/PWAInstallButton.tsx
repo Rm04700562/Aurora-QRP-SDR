@@ -66,11 +66,6 @@ export const PWAInstallButton: React.FC = () => {
         onClick={handlePrimaryClick}
         data-testid="pwa-install-btn"
         className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-cyan-400/45 bg-cyan-500/10 hover:bg-cyan-500/20 text-[10px] font-medium text-cyan-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        title={
-          isInstallable
-            ? 'Install Aurora 100W SDR as a standalone landscape app'
-            : 'Install Aurora 100W SDR in landscape view'
-        }
         aria-label="Install Aurora 100W SDR in landscape view"
       >
         <MonitorDown className="w-3 h-3" aria-hidden="true" />

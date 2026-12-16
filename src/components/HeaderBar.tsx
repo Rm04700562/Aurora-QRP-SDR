@@ -104,7 +104,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           data-testid="power-button"
           aria-pressed={isPoweredOn}
           aria-label={isPoweredOn ? 'Power Radio Off' : 'Power Radio On'}
-          title={isPoweredOn ? 'Power Off Transceiver' : 'Power On Transceiver'}
           className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-display font-bold tracking-wider uppercase transition-all cursor-pointer shrink-0 whitespace-nowrap ${
             isPoweredOn
               ? 'bg-emerald-500/15 border-emerald-400/70 text-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.22)] hover:bg-emerald-500/25'
@@ -152,11 +151,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                   : 'bg-[#0f1724] border-[#25374d] text-slate-300 hover:border-sky-400/50 hover:text-white cursor-pointer'
               }`}
               aria-pressed={audioBtnState === 'on'}
-              title={
-                audioBtnState === 'needs-gesture'
-                  ? 'Radio is ON — click here or anywhere on the console to start browser speaker audio'
-                  : 'Enable or mute SDR receiver & VOIP speaker audio'
-              }
             >
               {audioBtnState === 'off'
                 ? 'Audio: Off'
@@ -172,7 +166,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         <div
           data-testid="utc-clock"
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] font-mono-tabular text-[10px] text-sky-300 whitespace-nowrap shrink-0"
-          title="Coordinated Universal Time (UTC)"
         >
           <Clock className="w-3 h-3 text-sky-400 shrink-0" aria-hidden="true" />
           <span>{utcTimeStr}</span>
@@ -180,7 +173,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <div
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#223247] bg-[#0b121c] text-[10px] text-slate-200 whitespace-nowrap shrink-0"
-          title={`${peerCount} operator(s) online in room`}
         >
           <span className={`w-1.5 h-1.5 rounded-full ${statusColor}`} aria-hidden="true" />
           <span>{statusLabel}</span>
@@ -229,7 +221,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           type="button"
           onClick={onOpenPropagation}
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#23344a] bg-[#0e1623] hover:border-sky-400/60 text-[10.5px] text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="Adjust ionospheric propagation conditions"
         >
           <Waves className="w-3 h-3 text-sky-400" aria-hidden="true" />
           <span className="font-mono-tabular">
@@ -242,7 +233,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           onClick={onOpenCallsignRegistry}
           data-testid="open-callsign-registry-btn"
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-[10.5px] font-medium text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="Get HR Call Sign (Non-Hams) or Register Licensed Amateur Call Sign"
         >
           <IdCard className="w-3 h-3" aria-hidden="true" />
           <span>Register</span>
@@ -252,7 +242,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           type="button"
           onClick={onOpenLearn}
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-[10.5px] font-medium text-emerald-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="Beginner Amateur Radio Guide & Checklist"
         >
           <BookOpen className="w-3 h-3" aria-hidden="true" />
           <span>Learn</span>
@@ -265,7 +254,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           onClick={onOpenAdmin}
           data-testid="open-admin-panel-btn"
           className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-[10.5px] font-medium text-rose-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="ZS1ROM Net Control Admin Panel"
         >
           <ShieldCheck className="w-3 h-3" aria-hidden="true" />
           <span>Admin</span>
@@ -276,7 +264,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           onClick={onOpenSettings}
           data-testid="header-callsign-btn"
           className="px-1.5 py-0.5 rounded border border-[#2a3f59] bg-[#121d2d] hover:border-sky-400/60 font-mono-tabular text-[10.5px] font-semibold text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="Edit Station Callsign, QTH & 100W Output"
         >
           {callsign}
         </button>

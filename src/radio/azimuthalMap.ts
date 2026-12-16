@@ -1,5 +1,5 @@
 import { BandId, QthLocation, RemoteStation, SignalEvaluation } from '../types/radio';
-import { angularDiffDeg, maidenheadFromLatLon } from './physics';
+import { angularDiffDeg, calculateBearingDeg, maidenheadFromLatLon } from './physics';
 
 export type LonLat = [number, number];
 
@@ -324,6 +324,40 @@ export function buildWorldMapBeamPaths(
     .map((seg) =>
       seg.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')
     );
+}
+
+/**
+ * Projects the far endpoint of the great-circle beam line into 0..360 x 0..180 SVG space.
+ */
+export function getWorldMapBeamEndpoint(
+  from: QthLocation,
+  bearingDeg: number,
+  maxAngularDeg = 105
+): { x: number; y: number } {
+  const pt = destinationLatLon(from, bearingDeg, maxAngularDeg);
+  return {
+    x: ((pt.lon + 180) / 360) * 360,
+    y: ((90 - pt.lat) / 180) * 180,
+  };
+}
+
+/**
+ * Converts a point in 0..360 x 0..180 equirectangular world-map SVG space
+ * into a compass bearing (0..359°) from the operator's QTH.
+ */
+export function bearingFromWorldMapSvgPoint(
+  qth: QthLocation,
+  svgX: number,
+  svgY: number
+): number | null {
+  const clampedX = Math.max(0, Math.min(360, svgX));
+  const clampedY = Math.max(0, Math.min(180, svgY));
+  const lon = clampedX - 180;
+  const lat = 90 - clampedY;
+  if (Math.hypot(lon - qth.lon, lat - qth.lat) < 0.25) {
+    return null;
+  }
+  return ((Math.round(calculateBearingDeg(qth, { lat, lon })) % 360) + 360) % 360;
 }
 
 export function describeBeamTarget(

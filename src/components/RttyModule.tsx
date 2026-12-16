@@ -321,7 +321,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
                 ? 'bg-amber-500/25 border-amber-400 text-amber-200'
                 : 'bg-[#0a1019] border-[#24364d] text-slate-300'
             }`}
-            title="Reverse Mark/Space FSK polarity"
           >
             REV
           </button>
@@ -335,7 +334,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
                 ? 'bg-sky-500/20 border-sky-400/70 text-sky-200'
                 : 'bg-[#0a1019] border-[#24364d] text-slate-400'
             }`}
-            title="Unshift On Space (Baudot ITA2)"
           >
             UOS
           </button>
@@ -345,7 +343,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
             data-testid="rtty-qsy-button"
             onClick={() => onTuneToFrequency(stdRttyHz, 'RTTY')}
             className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-sky-300 cursor-pointer"
-            title={`QSY to standard ${band} RTTY sub-band`}
           >
             <Radio className="w-2.5 h-2.5" />
             <span>QSY {(stdRttyHz / 1_000_000).toFixed(3)}</span>
@@ -357,7 +354,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
             disabled={!isPoweredOn}
             onClick={handleLoopbackTest}
             className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500 hover:text-slate-950 text-emerald-200 cursor-pointer disabled:opacity-40"
-            title="Synthesize real FSK PCM audio and run Goertzel DSP loopback demodulator"
           >
             <FlaskConical className="w-2.5 h-2.5" />
             <span>Loopback</span>
@@ -395,7 +391,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
               })
             }
             aria-label="Fine-tune RTTY down 10 Hz"
-            title="Shift RTTY center frequency -10 Hz"
             className="px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-slate-200 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
           >
             -10Hz
@@ -437,7 +432,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
               })
             }
             aria-label="Fine-tune RTTY up 10 Hz"
-            title="Shift RTTY center frequency +10 Hz"
             className="px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-slate-200 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
           >
             +10Hz
@@ -453,7 +447,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
               })
             }
             aria-label="Reset RTTY fine-tune offset to 0 Hz"
-            title="Reset RTTY center offset to 0 Hz"
             className="px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-sky-300 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
           >
             0Hz
@@ -486,7 +479,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
                     })
                   }
                   className="px-1.5 py-0.5 rounded border border-amber-400/60 bg-amber-500/15 hover:bg-amber-500/30 text-amber-200 cursor-pointer whitespace-nowrap disabled:opacity-40"
-                  title="Snap RTTY Fine-Tune to align with incoming signal in 10Hz steps"
                 >
                   Align
                 </button>
@@ -579,7 +571,6 @@ export const RttyModule: React.FC<RttyModuleProps> = ({
               disabled={!isPoweredOn}
               onClick={() => onLogQso(dxCall.trim(), 'RTTY')}
               className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              title="Log RTTY contact to station logbook"
             >
               <BookPlus className="w-2.5 h-2.5" />
               <span>+Log QSO</span>

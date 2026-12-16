@@ -10,11 +10,14 @@ import {
 import {
   angularDiffDeg,
   ANTENNAS,
+  applyPropagationPreset,
   BANDS,
+  computeSwr,
   evaluateBandCondition,
   getAntennaSpec,
   getEffectiveAntennaBandPerformance,
   getLeftBandButtonClass,
+  isLiveDr2wActive,
   PROPAGATION_PRESETS,
   ssnFromSfi,
 } from '../radio/physics';
@@ -41,6 +44,8 @@ interface LeftControlColumnProps {
   qth: QthLocation;
   stations: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
   currentSwr?: number;
+  txPowerW?: number;
+  bandConditionsByBand?: Record<BandId, ReturnType<typeof evaluateBandCondition>>;
   onLocateMe?: () => void;
   onOpenSettings?: () => void;
 }
@@ -59,6 +64,8 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
   qth,
   stations,
   currentSwr,
+  txPowerW = 15,
+  bandConditionsByBand,
   onLocateMe,
   onOpenSettings,
 }) => {
@@ -66,7 +73,17 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
   const antPerf = getEffectiveAntennaBandPerformance(antennaId, activeBand);
   const isSlewing = Math.abs(rotorHeadingDeg - rotorTargetDeg) > 1;
   const isResonant = ant.resonantBands.includes(activeBand);
-  const bandCond = evaluateBandCondition(activeBand, propagation, qth);
+  const bandCond = useMemo(
+    () =>
+      bandConditionsByBand?.[activeBand] ??
+      evaluateBandCondition(activeBand, propagation, qth, {
+        powerW: txPowerW,
+        antennaId,
+        rotorHeadingDeg,
+        swr: currentSwr,
+      }),
+    [bandConditionsByBand, activeBand, propagation, qth, txPowerW, antennaId, rotorHeadingDeg, currentSwr]
+  );
 
   const mapContinentPaths = useMemo(
     () => buildAzimuthalContinentPaths(qth, 50, 50, 42),
@@ -165,7 +182,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
           id="antenna-select"
           value={antennaId}
           onChange={(e) => onChangeAntenna(e.target.value as AntennaId)}
-          title={ant.description}
           className="w-full px-1.5 py-1 rounded border border-[#273a52] bg-[#0a111a] text-[11px] font-medium text-slate-100 focus:outline-none focus:border-sky-400 cursor-pointer"
         >
           <optgroup label="Multi-Band &amp; Portable">
@@ -185,7 +201,8 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
         </select>
 
         <p className="mt-0.5 text-[10px] text-slate-400 leading-tight" data-testid="antenna-spec-summary">
-          {antPerf.forwardGainDbi.toFixed(1)} dBi · {ant.isDirectional ? (ant.isBidirectional ? 'Figure-8' : `${antPerf.beamwidthDeg}° beam`) : '360° omni'}
+          {antPerf.forwardGainDbi.toFixed(1)} dBi · {ant.isDirectional ? (ant.isBidirectional ? 'Figure-8' : `${antPerf.beamwidthDeg}°`) : '360° omni'}
+          {ant.isDirectional && !ant.isBidirectional && antPerf.frontToBackDb > 0 ? ` · ${antPerf.frontToBackDb}dB F/B` : ''}
           {!ant.isRotatable ? ' · Fixed' : ''}
           {typeof currentSwr === 'number' ? ` · SWR ${currentSwr.toFixed(1)}` : ''}
         </p>
@@ -201,7 +218,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               <span
                 data-testid="rotor-fixed-badge"
                 className="px-1 py-0 rounded bg-amber-500/15 border border-amber-400/40 text-[8px] font-mono-tabular text-amber-300 uppercase"
-                title="Rotator disabled for non-rotatable fixed wire/vertical antennas"
               >
                 FIXED
               </span>
@@ -216,7 +232,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               type="button"
               onClick={onOpenSettings}
               className="px-1 py-0.5 rounded border border-[#223449] bg-[#0a111c] hover:border-sky-400 text-[8.5px] font-mono-tabular text-emerald-300 cursor-pointer"
-              title={`Rotor globe centered on your QTH (${qth.lat.toFixed(2)}, ${qth.lon.toFixed(2)} · ${qth.grid}). Click to change location.`}
               data-testid="rotor-qth-grid"
             >
               {qth.grid}
@@ -227,7 +242,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                 onClick={onLocateMe}
                 className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#223449] bg-[#0a111c] hover:border-sky-400 text-[8.5px] font-mono-tabular text-sky-300 cursor-pointer"
                 aria-label="Center rotor map on my GPS location"
-                title="Center rotor map on your current GPS location"
               >
                 <LocateFixed className="w-2.5 h-2.5" aria-hidden="true" />
                 <span>GPS</span>
@@ -281,7 +295,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
             </span>
             <span
               className="text-[9px] text-emerald-300 font-mono-tabular truncate max-w-[92px]"
-              title={ant.isRotatable ? `Antenna beam pointing toward ${beamTargetLabel}` : 'Non-rotatable fixed antenna'}
               data-testid="rotor-beam-target"
             >
               {ant.isRotatable ? `→ ${beamTargetLabel}` : 'Fixed Pattern'}
@@ -415,9 +428,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                     className={ant.isRotatable ? 'cursor-pointer' : 'cursor-not-allowed'}
                     data-testid={dot.isBeacon ? undefined : `rotor-user-dot-${dot.callsign}`}
                   >
-                    <title>
-                      {`${dot.callsign} (${dot.band}) · ${Math.round(dot.distanceKm)} km · ${Math.round(dot.bearingDeg)}° — Click to turn rotor`}
-                    </title>
                     <circle cx={dot.x} cy={dot.y} r="5" fill="transparent" />
                     <circle
                       cx={dot.x}
@@ -470,6 +480,88 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               <circle cx="50" cy="50" r="34" fill="rgba(56, 189, 248, 0.14)" stroke="rgba(125, 211, 252, 0.5)" strokeWidth="0.9" pointerEvents="none" />
             )}
 
+            {/* Rotatable 6-spreader Hexbeam wire-frame geometry indicator */}
+            {antennaId === 'hexbeam' && (
+              <g
+                transform={`rotate(${rotorHeadingDeg} 50 50)`}
+                data-testid="rotor-hexbeam-overlay"
+                pointerEvents="none"
+              >
+                {/* Hexagonal perimeter & 6 fiberglass spreaders */}
+                <polygon
+                  points="50,36 62.1,43 62.1,57 50,64 37.9,57 37.9,43"
+                  fill="rgba(56, 189, 248, 0.12)"
+                  stroke="#7dd3fc"
+                  strokeWidth="0.75"
+                  strokeDasharray="1.8 1.2"
+                />
+                {[0, 60, 120, 180, 240, 300].map((deg) => {
+                  const rad = ((deg - 90) * Math.PI) / 180;
+                  return (
+                    <line
+                      key={`hex-spreader-${deg}`}
+                      x1="50"
+                      y1="50"
+                      x2={(50 + 14 * Math.cos(rad)).toFixed(1)}
+                      y2={(50 + 14 * Math.sin(rad)).toFixed(1)}
+                      stroke="#94a3b8"
+                      strokeWidth="0.55"
+                      opacity="0.85"
+                    />
+                  );
+                })}
+                {/* W-shaped driven wire (forward) & C-shaped reflector wire (rear) */}
+                <polyline
+                  points="37.9,43 50,48 62.1,43"
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <polyline
+                  points="37.9,57 50,64 62.1,57"
+                  fill="none"
+                  stroke="#fbbf24"
+                  strokeWidth="1.05"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </g>
+            )}
+
+            {/* Rotatable 9-element 3-band OptiBeam (40-80m) trap-free Yagi boom & staggered elements overlay */}
+            {antennaId === 'optibeam93' && (
+              <g
+                transform={`rotate(${rotorHeadingDeg} 50 50)`}
+                data-testid="rotor-optibeam93-overlay"
+                pointerEvents="none"
+              >
+                {/* Main heavy-duty aluminum boom (rear reflector to forward director) */}
+                <line
+                  x1="50"
+                  y1="33"
+                  x2="50"
+                  y2="67"
+                  stroke="#cbd5e1"
+                  strokeWidth="1.15"
+                  strokeLinecap="round"
+                />
+                {/* 2 full-span 80m elements (rear reflector + driven) */}
+                <line x1="33" y1="65" x2="67" y2="65" stroke="#fbbf24" strokeWidth="1.15" strokeLinecap="round" />
+                <line x1="34.5" y1="54" x2="65.5" y2="54" stroke="#f59e0b" strokeWidth="1.15" strokeLinecap="round" />
+                {/* 3 interleaved 60m elements */}
+                <line x1="36.5" y1="61" x2="63.5" y2="61" stroke="#34d399" strokeWidth="1.0" strokeLinecap="round" />
+                <line x1="37.5" y1="50" x2="62.5" y2="50" stroke="#34d399" strokeWidth="1.0" strokeLinecap="round" />
+                <line x1="39" y1="40" x2="61" y2="40" stroke="#34d399" strokeWidth="1.0" strokeLinecap="round" />
+                {/* 4 full-boom 40m elements (reflector, driven, D1, D2) */}
+                <line x1="39.5" y1="57.5" x2="60.5" y2="57.5" stroke="#38bdf8" strokeWidth="0.95" strokeLinecap="round" />
+                <line x1="40.5" y1="46.5" x2="59.5" y2="46.5" stroke="#38bdf8" strokeWidth="0.95" strokeLinecap="round" />
+                <line x1="41.5" y1="43" x2="58.5" y2="43" stroke="#7dd3fc" strokeWidth="0.95" strokeLinecap="round" />
+                <line x1="42.5" y1="35.5" x2="57.5" y2="35.5" stroke="#7dd3fc" strokeWidth="0.95" strokeLinecap="round" />
+              </g>
+            )}
+
             {/* Target tick */}
             <circle cx={targetTip.x} cy={targetTip.y} r="2.3" fill="#f59e0b" pointerEvents="none" />
 
@@ -499,7 +591,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                   ? 'bg-sky-500/20 border-sky-400 text-sky-300 cursor-pointer'
                   : 'bg-[#0a1019] border-[#1f3045] text-slate-400 hover:border-sky-400/50 hover:text-white cursor-pointer'
               }`}
-              title={ant.isRotatable ? `Point rotor ${preset.label} (${preset.deg}°)` : 'Rotator disabled for non-rotatable antenna'}
             >
               {preset.label}
             </button>
@@ -525,7 +616,15 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
         <div className="grid grid-cols-5 gap-1" role="group" aria-label="Amateur Radio Band Switches">
           {BANDS.map((band) => {
             const active = band.id === activeBand;
-            const cond = evaluateBandCondition(band.id, propagation, qth);
+            const bandSwr = active ? currentSwr : computeSwr(antennaId, band.id, 0, band.defaultHz);
+            const cond =
+              bandConditionsByBand?.[band.id] ??
+              evaluateBandCondition(band.id, propagation, qth, {
+                powerW: txPowerW,
+                antennaId,
+                rotorHeadingDeg,
+                swr: bandSwr,
+              });
             return (
               <button
                 key={band.id}
@@ -533,33 +632,37 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                 onClick={() => onSelectBand(band.id)}
                 data-band-id={band.id}
                 data-prop-rating={cond.rating}
-                title={`${band.label}: ${band.rangeLabel} MHz · Propagation: ${cond.rating} (QRN ${cond.noiseDbm} dBm)`}
-                className={`py-0.5 px-0 rounded text-[10px] font-mono-tabular tracking-tight transition-colors cursor-pointer border text-center ${getLeftBandButtonClass(active)}`}
+                data-dr2w-snr-db={cond.dr2wSnrDb}
+                data-dr2w-color={cond.dr2wColor}
+                className={`py-0.5 px-0 rounded text-[10px] font-mono-tabular tracking-tight transition-none cursor-pointer border text-center flex flex-col items-center gap-0.5 ${getLeftBandButtonClass(active)}`}
                 aria-pressed={active}
                 aria-label={`${band.label} ${band.rangeLabel} ${cond.rating}`}
               >
-                {band.label}
+                <span className="leading-none">{band.label}</span>
+                <span
+                  className="h-[2px] w-4 rounded-full"
+                  style={{ backgroundColor: cond.dr2wColor }}
+                  aria-hidden="true"
+                />
               </button>
             );
           })}
         </div>
       </section>
 
-      {/* PROPAGATION CONDITIONS */}
-      <section className="sdr-panel rounded-md p-1.5 flex-1 flex flex-col justify-between gap-1">
+      {/* DR2W PROPAGATION CONDITIONS */}
+      <section className="sdr-panel rounded-md p-1.5 flex-1 flex flex-col justify-start gap-1.5">
         <div className="flex items-center justify-between gap-1">
           <div
             className="flex items-center gap-1 text-[10px] font-display font-semibold tracking-wider uppercase text-slate-200"
-            title={`VOACAP Hourly Feed (${propagation.sourceLabel ?? 'Hourly'}) · Updated ${propagation.lastUpdatedUtc ?? 'now'} · Next ${propagation.nextUpdateUtc ?? 'top of hour'}`}
           >
             <SunMedium className="w-3 h-3 text-amber-400" aria-hidden="true" />
-            <span>VOACAP</span>
+            <span>DR2W</span>
           </div>
           <button
             type="button"
             onClick={onOpenPropagation}
             className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[9px] font-mono-tabular text-sky-300 cursor-pointer"
-            title="Open Full VOACAP Ionospheric Propagation Studio"
           >
             <SlidersHorizontal className="w-2.5 h-2.5" aria-hidden="true" />
             <span>Studio</span>
@@ -570,7 +673,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
         <div
           className="grid grid-cols-3 gap-0.5 text-center font-mono-tabular text-[9px]"
           aria-label="Live Solar & Ionospheric Metrics"
-          title={`VOACAP SSN ${propagation.ssn ?? ssnFromSfi(propagation.sfi)} · SFI ${propagation.sfi} · K${propagation.kIndex} · A${propagation.aIndex} · MUF ${bandCond.mufMhz} MHz`}
         >
           <div className="rounded border border-[#1d2c3f] bg-[#080e16] py-0.5">
             <span className="text-slate-400">SFI </span>
@@ -597,15 +699,9 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               <button
                 key={preset.name}
                 type="button"
-                onClick={() =>
-                  onUpdatePropagation({
-                    ...preset.conditions,
-                    utcHour: preset.name === 'Quiet Low-Band Night' ? 2 : preset.name === 'Solar Max Opening' ? 14 : propagation.utcHour,
-                  })
-                }
+                onClick={() => onUpdatePropagation(applyPropagationPreset(preset.name, propagation, qth.lon))}
                 aria-pressed={active}
                 aria-label={`Condition ${preset.name}`}
-                title={`Apply ${preset.name} propagation preset`}
                 className={`h-[18px] rounded text-[8.5px] font-display font-semibold tracking-tight border transition-colors cursor-pointer flex items-center justify-center ${
                   active
                     ? 'bg-sky-500 border-sky-400 text-slate-950 font-bold'
@@ -635,7 +731,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                 ? 'bg-sky-500/25 border-sky-400 text-sky-200 font-semibold'
                 : 'bg-[#0a1019] border-[#1f3045] text-slate-400 hover:text-white'
             }`}
-            title="Toggle Sporadic-E high-band skip openings"
           >
             Es
           </button>
@@ -655,7 +750,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                 ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold'
                 : 'bg-[#0a1019] border-[#1f3045] text-slate-400 hover:text-white'
             }`}
-            title="Toggle Greyline dawn/dusk DX ducting"
           >
             Grey
           </button>
@@ -675,7 +769,6 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
                 ? 'bg-purple-500/25 border-purple-400 text-purple-200 font-semibold'
                 : 'bg-[#0a1019] border-[#1f3045] text-slate-400 hover:text-white'
             }`}
-            title="Toggle Aurora flutter & polar static"
           >
             Aur
           </button>
@@ -686,11 +779,10 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               onUpdatePropagation({
                 ...propagation,
                 utcHour: (Math.floor(propagation.utcHour) + 4) % 24,
-                presetName: 'Custom',
+                presetName: isLiveDr2wActive(propagation) ? 'DR2W Live' : 'Custom',
               })
             }
             className="flex-1 h-[17px] rounded text-[8.5px] font-mono-tabular border border-[#1f3045] bg-[#0a1019] hover:border-sky-400/50 text-slate-300 hover:text-white cursor-pointer"
-            title="Advance simulated UTC solar time by +4 hours"
           >
             {String(Math.floor(propagation.utcHour)).padStart(2, '0')}Z
           </button>

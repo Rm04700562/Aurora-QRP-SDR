@@ -50,6 +50,7 @@ export interface SpectrumSampleInput {
     binsDb: Float32Array;
     maxAudioHz: number;
   } | null;
+  rxSignalPeakDbm?: number | null;
   randomFn?: () => number;
 }
 
@@ -562,7 +563,11 @@ export function synthesizeSpectrumSlice(input: SpectrumSampleInput): Float32Arra
           // Reject low ambient audio-graph noise so only true signals/tones project onto RF scope
           if (Number.isFinite(dbfs) && dbfs > -78) {
             const norm = Math.max(0, Math.min(1, (dbfs - -78) / 62));
-            const peakTargetDbm = fft.isTx ? -22 : Math.min(-42, baseFloor + 46);
+            const rxTargetDbm =
+              typeof input.rxSignalPeakDbm === 'number' && Number.isFinite(input.rxSignalPeakDbm)
+                ? Math.max(baseFloor + 12, Math.min(-42, input.rxSignalPeakDbm + 8))
+                : Math.min(-42, baseFloor + 46);
+            const peakTargetDbm = fft.isTx ? -22 : rxTargetDbm;
             const mappedDbm = baseFloor + norm * (peakTargetDbm - baseFloor);
             if (mappedDbm > dbm) {
               dbm = dbm + (mappedDbm - dbm) * 0.88;

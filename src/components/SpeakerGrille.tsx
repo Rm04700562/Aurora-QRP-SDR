@@ -6,7 +6,6 @@ export const SpeakerGrille: React.FC = () => {
       data-testid="alc-speaker-grille"
       aria-hidden="true"
       className="h-[18px] w-full rounded border border-[#1a293c] bg-gradient-to-b from-[#0b121c] to-[#060a10] px-1.5 flex items-center justify-between gap-1.5 shadow-[inset_0_1px_3px_rgba(0,0,0,0.85)] pointer-events-none select-none"
-      title="Monitor Speaker"
     >
       <span className="text-[7.5px] font-display uppercase tracking-widest text-slate-500 shrink-0 leading-none">
         SPKR

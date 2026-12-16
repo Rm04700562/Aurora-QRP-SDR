@@ -250,13 +250,6 @@ export const RotaryKnob: React.FC<RotaryKnobProps> = ({
               ? 'cursor-grabbing scale-[1.03]'
               : 'cursor-grab hover:brightness-110'
         }`}
-        title={
-          disabled
-            ? 'Power on radio to adjust'
-            : defaultValue !== undefined
-              ? 'Drag up/right to turn clockwise, scroll wheel, arrow keys, or double-click to reset'
-              : 'Drag up/right to turn clockwise, scroll wheel, or use arrow keys'
-        }
       >
         <svg viewBox="0 0 64 64" className={svgSizeClass} aria-hidden="true">
           <defs>

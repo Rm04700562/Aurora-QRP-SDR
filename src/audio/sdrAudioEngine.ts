@@ -86,6 +86,7 @@ export class SdrAudioEngine {
   private txAnalyser: AnalyserNode | null = null;
   private micMonitorGain: GainNode | null = null;
   private fftScratch: Float32Array | null = null;
+  private timeScratch: Float32Array | null = null;
   private basebandBinsScratch: Float32Array = new Float32Array(96);
 
   private micStream: MediaStream | null = null;
@@ -101,6 +102,13 @@ export class SdrAudioEngine {
   private activeToneBufferSrc: AudioBufferSourceNode | null = null;
   private continuousLoopTimer: number | null = null;
   private toneSequenceEpoch = 0;
+
+  private voiceBulletinSrc: AudioBufferSourceNode | null = null;
+  private voiceBulletinGain: GainNode | null = null;
+  private voiceBulletinAnalyser: AnalyserNode | null = null;
+  private voiceEnvScratch: Float32Array | null = null;
+  private voiceBulletinActiveUntilMs = 0;
+  private voiceBulletinEpoch = 0;
 
   private toneTelemetry: {
     mode: 'IDLE' | 'CW' | 'RTTY' | 'JTTY' | 'SSTV' | 'FT8' | 'DIGITAL';
@@ -267,6 +275,10 @@ export class SdrAudioEngine {
       this.txAnalyser.minDecibels = -115;
       this.txAnalyser.maxDecibels = -15;
 
+      this.voiceBulletinAnalyser = this.ctx.createAnalyser();
+      this.voiceBulletinAnalyser.fftSize = 512;
+      this.voiceBulletinAnalyser.smoothingTimeConstant = 0.45;
+
       this.fftScratch = new Float32Array(this.rxAnalyser.frequencyBinCount);
 
       this.sidetoneGain.connect(this.txAnalyser);
@@ -410,6 +422,10 @@ export class SdrAudioEngine {
     this.updateParams({ ...this.currentParams, isTransmitting: tx });
   }
 
+  public setAudioEnabled(enabled: boolean) {
+    this.updateParams({ ...this.currentParams, audioEnabled: enabled });
+  }
+
   public updateParams(next: SdrAudioParams) {
     if ((!next.isTransmitting || next.isPoweredOn === false) && (this.micActive || this.micStream)) {
       this.stopMicrophone();
@@ -478,7 +494,11 @@ export class SdrAudioEngine {
     const rfScale = 0.25 + (next.rfGainPct / 100) * 1.1;
     const nrAttenuation = 1 - (next.noiseReductionPct / 100) * 0.8;
     const modeHissBoost = next.mode === 'FM' ? 1.35 : next.mode === 'CW' ? 0.75 : 0.95;
-    const agcDuck = next.bestSignalInPassband && next.bestSignalSnrDb > 10 ? 0.48 : 1.0;
+    // Smooth HF AGC capture: weak signals sit in full band noise while strong beam signals quiet the hiss
+    const agcDuck =
+      next.bestSignalInPassband && next.bestSignalSnrDb > 4
+        ? Math.max(0.34, 1.0 - Math.min(1, (next.bestSignalSnrDb - 4) / 40) * 0.66)
+        : 1.0;
     const targetNoise = powered
       ? 0.16 * rfScale * nrAttenuation * rxProfile.qrnNoiseScale * modeHissBoost * agcDuck
       : 0;
@@ -856,7 +876,11 @@ export class SdrAudioEngine {
       ctx.state !== 'running' ||
       !analyser ||
       !this.fftScratch ||
-      !shouldSampleBasebandSpectrum(isTx, Date.now(), this.rxSignalActiveUntilMs)
+      !shouldSampleBasebandSpectrum(
+        isTx,
+        Date.now(),
+        Math.max(this.rxSignalActiveUntilMs, this.voiceBulletinActiveUntilMs)
+      )
     ) {
       this.basebandBinsScratch.fill(-120);
       return { active: false, isTx, binsDb: this.basebandBinsScratch, maxAudioHz };
@@ -889,6 +913,80 @@ export class SdrAudioEngine {
       binsDb: this.basebandBinsScratch,
       maxAudioHz,
     };
+  }
+
+  /**
+   * Samples live receiver audio/white-noise RMS level in dBFS (-55..-1 dB) from rxAnalyser.
+   * Returns null if Web Audio is not yet running or transceiver is transmitting / powered off.
+   */
+  public getRxAudioLevelDb(): number | null {
+    const ctx = this.ctx;
+    const analyser = this.rxAnalyser;
+    if (
+      !ctx ||
+      ctx.state !== 'running' ||
+      !analyser ||
+      this.currentParams.isTransmitting ||
+      !(this.currentParams.isPoweredOn ?? true)
+    ) {
+      return null;
+    }
+
+    const len = analyser.fftSize;
+    if (!this.timeScratch || this.timeScratch.length !== len) {
+      this.timeScratch = new Float32Array(len);
+    }
+    analyser.getFloatTimeDomainData(this.timeScratch as Float32Array<ArrayBuffer>);
+
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const s = this.timeScratch[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    if (!Number.isFinite(rms) || rms <= 0.00005) {
+      return null;
+    }
+
+    const db = Math.max(-55, Math.min(-1, 20 * Math.log10(rms)));
+    return Number(db.toFixed(1));
+  }
+
+  /**
+   * Samples live transmit audio RMS level in dBFS (-55..-0.5 dB) from txAnalyser
+   * (fed directly by both live PTT microphone monitor and digital TX sidetone oscillators).
+   */
+  public getTxAudioLevelDb(): number | null {
+    const ctx = this.ctx;
+    const analyser = this.txAnalyser;
+    if (
+      !ctx ||
+      ctx.state !== 'running' ||
+      !analyser ||
+      !this.currentParams.isTransmitting ||
+      !(this.currentParams.isPoweredOn ?? true)
+    ) {
+      return null;
+    }
+
+    const len = analyser.fftSize;
+    if (!this.timeScratch || this.timeScratch.length !== len) {
+      this.timeScratch = new Float32Array(len);
+    }
+    analyser.getFloatTimeDomainData(this.timeScratch as Float32Array<ArrayBuffer>);
+
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const s = this.timeScratch[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    if (!Number.isFinite(rms) || rms <= 0.00015) {
+      return null;
+    }
+
+    const db = Math.max(-55, Math.min(-0.5, 20 * Math.log10(rms)));
+    return Number(db.toFixed(1));
   }
 
   private clearContinuousLoop() {
@@ -940,6 +1038,195 @@ export class SdrAudioEngine {
   public stopMorseSequence() {
     this.clearContinuousLoop();
     this.stopActiveToneNodes();
+  }
+
+  /**
+   * Samples instantaneous pre-AGC normalized speech modulation envelope (0..1) of the currently
+   * playing AI voice channel (20m ARRL, 40m QSO, 80m ARRL) for live SSB RF/S-meter deflection.
+   * Returns null when no voice bulletin is actively playing or Web Audio is not running.
+   */
+  public getVoiceBulletinEnvelope(): number | null {
+    const ctx = this.ctx;
+    const analyser = this.voiceBulletinAnalyser;
+    if (
+      !ctx ||
+      ctx.state !== 'running' ||
+      !analyser ||
+      !this.voiceBulletinSrc ||
+      this.currentParams.isTransmitting ||
+      !(this.currentParams.isPoweredOn ?? true)
+    ) {
+      return null;
+    }
+
+    const len = analyser.fftSize;
+    if (!this.voiceEnvScratch || this.voiceEnvScratch.length !== len) {
+      this.voiceEnvScratch = new Float32Array(len);
+    }
+    analyser.getFloatTimeDomainData(this.voiceEnvScratch as Float32Array<ArrayBuffer>);
+
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      const s = this.voiceEnvScratch[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    if (!Number.isFinite(rms) || rms <= 0.0005) {
+      return 0;
+    }
+    const db = 20 * Math.log10(rms);
+    return Math.max(0, Math.min(1, (db + 46) / 34));
+  }
+
+  public stopRxVoiceBulletin() {
+    this.voiceBulletinEpoch += 1;
+    this.voiceBulletinActiveUntilMs = 0;
+    if (this.voiceBulletinGain && this.ctx) {
+      try {
+        this.voiceBulletinGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.voiceBulletinGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.012);
+      } catch {
+        // Ignore already-stopped node errors
+      }
+    }
+    if (this.voiceBulletinSrc) {
+      this.voiceBulletinSrc.onended = null;
+      try {
+        this.voiceBulletinSrc.stop(this.ctx ? this.ctx.currentTime + 0.03 : undefined);
+      } catch {
+        // Ignore already-stopped source errors
+      }
+      try {
+        this.voiceBulletinSrc.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    this.voiceBulletinSrc = null;
+    this.voiceBulletinGain = null;
+  }
+
+  public setRxVoiceBulletinParams(gainLevel: number, freqOffsetHz = 0) {
+    if (!this.ctx) return;
+    if (this.voiceBulletinGain) {
+      const clamped = Math.max(0.015, Math.min(1.6, gainLevel));
+      this.voiceBulletinGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.04);
+    }
+    if (this.voiceBulletinSrc) {
+      // Keep SSB detune subtle (+/-35 cents) so tuning offsets never shift male voices into female pitch or vice versa
+      const detuneCents = Math.max(-35, Math.min(35, freqOffsetHz * 0.02));
+      this.voiceBulletinSrc.detune.setTargetAtTime(detuneCents, this.ctx.currentTime, 0.04);
+    }
+  }
+
+  /**
+   * Decodes and plays a WAV AI voice broadcast/QSO through a warm communications SSB
+   * voice path (105-3000 Hz -> AGC -> AF Gain -> Master Limiter) that preserves both
+   * deep adult male baritone resonance (110-135 Hz) and natural female clarity (195-230 Hz).
+   */
+  public async playRxVoiceBulletin(
+    wavArrayBuffer: ArrayBuffer,
+    gainLevel = 0.72,
+    freqOffsetHz = 0,
+    onEnded?: () => void
+  ): Promise<boolean> {
+    this.stopRxVoiceBulletin();
+    const epoch = this.voiceBulletinEpoch;
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+
+    if (shouldUnlockAudioState(ctx.state)) {
+      try {
+        await ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    if (epoch !== this.voiceBulletinEpoch || ctx.state !== 'running') {
+      return false;
+    }
+
+    let decoded: AudioBuffer;
+    try {
+      decoded = await ctx.decodeAudioData(wavArrayBuffer.slice(0));
+    } catch {
+      return false;
+    }
+
+    if (epoch !== this.voiceBulletinEpoch || this.currentParams.isTransmitting) {
+      return false;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = decoded;
+    // Clamp detune to +/-35 cents max so male/female vocal register is always preserved faithfully
+    src.detune.value = Math.max(-35, Math.min(35, freqOffsetHz * 0.02));
+
+    // Dedicated warm SSB voice filter (105 Hz HPF -> 3000 Hz LPF -> gentle +2 dB @ 1650 Hz presence)
+    // avoids the steep 340 Hz + 1350 Hz IF bandpass that otherwise strips -40 dB of male chest fundamentals
+    const voiceHp = ctx.createBiquadFilter();
+    voiceHp.type = 'highpass';
+    voiceHp.frequency.value = 105;
+    voiceHp.Q.value = 0.707;
+
+    const voiceLp = ctx.createBiquadFilter();
+    voiceLp.type = 'lowpass';
+    voiceLp.frequency.value = 3000;
+    voiceLp.Q.value = 0.75;
+
+    const voicePresence = ctx.createBiquadFilter();
+    voicePresence.type = 'peaking';
+    voicePresence.frequency.value = 1650;
+    voicePresence.Q.value = 1.0;
+    voicePresence.gain.value = 2.0;
+
+    const gain = ctx.createGain();
+    const clampedGain = Math.max(0.015, Math.min(1.6, gainLevel));
+    const now = ctx.currentTime;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(clampedGain, now + 0.04);
+
+    const dest =
+      this.rxAgcCompressor ??
+      this.masterGain ??
+      ctx.destination;
+
+    src.connect(voiceHp);
+    voiceHp.connect(voiceLp);
+    voiceLp.connect(voicePresence);
+    voicePresence.connect(gain);
+    gain.connect(dest);
+    if (this.voiceBulletinAnalyser) {
+      gain.connect(this.voiceBulletinAnalyser);
+    }
+
+    this.voiceBulletinSrc = src;
+    this.voiceBulletinGain = gain;
+    this.voiceBulletinActiveUntilMs = Date.now() + Math.round(decoded.duration * 1000) + 150;
+
+    src.onended = () => {
+      const stillCurrent = this.voiceBulletinSrc === src && epoch === this.voiceBulletinEpoch;
+      if (this.voiceBulletinSrc === src) {
+        this.voiceBulletinSrc = null;
+        this.voiceBulletinGain = null;
+        this.voiceBulletinActiveUntilMs = 0;
+      }
+      try {
+        src.disconnect();
+        voiceHp.disconnect();
+        voiceLp.disconnect();
+        voicePresence.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      if (stillCurrent) {
+        onEnded?.();
+      }
+    };
+
+    src.start(now + 0.02);
+    return true;
   }
 
   private scheduleTimedSequence(
@@ -1470,6 +1757,7 @@ export class SdrAudioEngine {
     options?: {
       jttyConfig?: Partial<JttyCodecConfig>;
       activeModuleTab?: WorkspaceModuleTab;
+      teleprinterVariant?: 'RTTY' | 'JTTY';
       ft8AudioFreqHz?: number;
       sstvMode?: SstvModeId;
       qthGrid?: string;
@@ -1511,7 +1799,10 @@ export class SdrAudioEngine {
     }
 
     if (mode === 'RTTY') {
-      if (options?.activeModuleTab === 'jtty') {
+      const isJttyActive =
+        options?.activeModuleTab === 'jtty' ||
+        (options?.activeModuleTab !== 'rtty' && options?.teleprinterVariant === 'JTTY');
+      if (isJttyActive) {
         const jttyCfg = options.jttyConfig ?? {};
         const diddle = `RYRY DE ${callsign} カナ `;
         const segs = jttyMarkSpaceTimeline(diddle, jttyCfg);
@@ -1620,6 +1911,7 @@ export class SdrAudioEngine {
 
   public dispose() {
     this.stopMorseSequence();
+    this.stopRxVoiceBulletin();
     this.stopMicrophone();
     this.noiseSource?.stop();
     this.impulseSource?.stop();

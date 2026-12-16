@@ -106,12 +106,17 @@ export function isDigitalModeSwitchId(value: string): value is DigitalModeSwitch
   return DIGITAL_MODE_BUTTONS.some((item) => item.id === value);
 }
 
+export type TeleprinterVariant = 'RTTY' | 'JTTY';
+
 export function resolveActiveDigitalModeId(
   mode: RadioMode,
-  activeModuleTab?: WorkspaceModuleTab
+  activeModuleTab?: WorkspaceModuleTab,
+  teleprinterVariant?: TeleprinterVariant
 ): DigitalModeSwitchId | null {
   if (mode === 'RTTY') {
-    return activeModuleTab === 'jtty' ? 'JTTY' : 'RTTY';
+    if (activeModuleTab === 'jtty') return 'JTTY';
+    if (activeModuleTab === 'rtty') return 'RTTY';
+    return teleprinterVariant === 'JTTY' ? 'JTTY' : 'RTTY';
   }
   if (mode === 'CW' || mode === 'SSTV' || mode === 'FT8' || mode === 'DIGITAL') {
     return mode;
@@ -136,9 +141,15 @@ export function resolveDigitalSwitchForTab(tab: WorkspaceModuleTab): DigitalMode
   }
 }
 
-export function getDisplayModeLabel(mode: RadioMode, activeModuleTab?: WorkspaceModuleTab): string {
-  if (mode === 'RTTY' && activeModuleTab === 'jtty') {
-    return 'JTTY';
+export function getDisplayModeLabel(
+  mode: RadioMode,
+  activeModuleTab?: WorkspaceModuleTab,
+  teleprinterVariant?: TeleprinterVariant
+): string {
+  if (mode === 'RTTY') {
+    if (activeModuleTab === 'jtty') return 'JTTY';
+    if (activeModuleTab === 'rtty') return 'RTTY';
+    if (teleprinterVariant === 'JTTY') return 'JTTY';
   }
   return mode;
 }

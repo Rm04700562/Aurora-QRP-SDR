@@ -788,7 +788,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   onClick={() => void handleManualModeration('remove')}
                   disabled={moderationCallsign.trim().length < 2}
                   data-testid="admin-manual-remove-btn"
-                  title="Disconnect if online and remove callsign from registry without banning"
                   className="flex items-center justify-center gap-1 px-2.5 py-1 rounded border border-amber-400/60 bg-amber-500/15 hover:bg-amber-500/35 text-[11px] font-display font-bold uppercase text-amber-200 cursor-pointer disabled:opacity-40"
                 >
                   <Trash2 className="w-3 h-3" aria-hidden="true" />
@@ -799,7 +798,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   onClick={() => void handleManualModeration('block')}
                   disabled={moderationCallsign.trim().length < 2}
                   data-testid="admin-manual-block-btn"
-                  title="Disconnect, remove from registry, and permanently block callsign"
                   className="flex items-center justify-center gap-1 px-2.5 py-1 rounded border border-rose-400/70 bg-rose-500/25 hover:bg-rose-600 text-[11px] font-display font-bold uppercase text-rose-100 hover:text-white cursor-pointer disabled:opacity-40"
                 >
                   <Ban className="w-3 h-3" aria-hidden="true" />
@@ -927,7 +925,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 onClick={() =>
                                   void handleModerateMember({ id: st.id, callsign: st.callsign }, 'disconnect')
                                 }
-                                title="Kick current session without removing registration"
                                 className="px-2 py-0.5 rounded border border-slate-500/60 bg-slate-700/30 hover:bg-slate-600/50 text-[10.5px] text-slate-200 cursor-pointer"
                               >
                                 Disconnect
@@ -937,7 +934,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 onClick={() =>
                                   void handleModerateMember({ id: st.id, callsign: st.callsign }, 'remove')
                                 }
-                                title="Disconnect and remove callsign from registry"
                                 className="flex items-center gap-1 px-2 py-0.5 rounded border border-amber-400/60 bg-amber-500/15 hover:bg-amber-500/30 text-[10.5px] text-amber-200 cursor-pointer"
                               >
                                 <Trash2 className="w-3 h-3" aria-hidden="true" />
@@ -948,7 +944,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 onClick={() =>
                                   void handleModerateMember({ id: st.id, callsign: st.callsign }, 'block')
                                 }
-                                title="Disconnect, remove from registry, and permanently block"
                                 className="flex items-center gap-1 px-2 py-0.5 rounded border border-rose-400/70 bg-rose-500/25 hover:bg-rose-600 text-[10.5px] text-rose-100 hover:text-white cursor-pointer"
                               >
                                 <Ban className="w-3 h-3" aria-hidden="true" />
@@ -1091,7 +1086,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         <div className="min-w-0">
                           <div className="text-rose-300 font-semibold">{entry.callsign}</div>
                           {entry.reason && (
-                            <div className="text-[10px] text-slate-400 truncate" title={entry.reason}>
+                            <div className="text-[10px] text-slate-400 truncate">
                               {entry.reason}
                             </div>
                           )}

@@ -54,6 +54,7 @@ interface SpectrumWaterfallProps {
   onChangeZoom: (z: number) => void;
   isPoweredOn?: boolean;
   isActive?: boolean;
+  rxSignalPeakDbm?: number | null;
 }
 
 const PALETTE_ORDER: WaterfallPaletteId[] = ['aurora', 'thermal', 'phosphor'];
@@ -90,6 +91,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
   onChangeZoom,
   isPoweredOn = true,
   isActive = true,
+  rxSignalPeakDbm = null,
 }) => {
   const scopePaneRef = useRef<HTMLDivElement | null>(null);
   const wfPaneRef = useRef<HTMLDivElement | null>(null);
@@ -163,6 +165,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
     peakHoldEnabled,
     stepHz,
     audioEngine,
+    rxSignalPeakDbm,
     onTuneToFrequency,
     onTuneDelta,
   });
@@ -188,6 +191,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
     peakHoldEnabled,
     stepHz,
     audioEngine,
+    rxSignalPeakDbm,
     onTuneToFrequency,
     onTuneDelta,
   };
@@ -352,6 +356,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
         toneTelemetry: toneTel,
         rttyShiftHz: s.rttyShiftHz,
         basebandFft,
+        rxSignalPeakDbm: s.rxSignalPeakDbm,
       });
 
       const smoothed = smoothedRef.current;
@@ -738,7 +743,6 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
                 ? 'border-sky-400/70 bg-sky-500/15 text-sky-300'
                 : 'border-[#24364d] bg-[#0a1019] text-slate-400'
             }`}
-            title="Toggle spectrum peak-hold envelope"
           >
             PK
           </button>
@@ -748,7 +752,6 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
             onClick={cyclePalette}
             className="px-1 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[9.5px] font-mono-tabular text-amber-300 cursor-pointer whitespace-nowrap"
             aria-label={`Waterfall Palette ${PALETTE_LABELS[palette]}`}
-            title="Cycle waterfall color palette (Aurora / Thermal / Phosphor)"
           >
             {PALETTE_LABELS[palette]}
           </button>
@@ -758,7 +761,6 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
             onClick={() => onChangeZoom(1)}
             className="p-0.5 rounded border border-[#24364d] bg-[#0a1019] text-slate-300 hover:border-sky-400 cursor-pointer"
             aria-label="Center Spectrum Scope"
-            title="Reset Zoom to 1x"
           >
             <Crosshair className="w-3 h-3" />
           </button>
@@ -771,7 +773,6 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
             }}
             className="p-0.5 rounded border border-[#24364d] bg-[#0a1019] text-slate-300 hover:border-sky-400 cursor-pointer"
             aria-label="Toggle Span Width"
-            title={`Toggle ${getDefaultSpanKhzForBandAndMode(band, mode)} kHz (${band} ${mode}) / ${getAlternateSpanKhzForBandAndMode(band, mode)} kHz span`}
           >
             <Maximize2 className="w-3 h-3" />
           </button>

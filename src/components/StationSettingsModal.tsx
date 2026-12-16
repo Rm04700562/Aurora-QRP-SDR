@@ -357,7 +357,6 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
                 onClick={() => setDraftSMeterDbPerStep(DEFAULT_S_METER_DB_PER_STEP)}
                 disabled={draftSMeterDbPerStep === DEFAULT_S_METER_DB_PER_STEP}
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0b121c] hover:border-sky-400 text-[10px] text-slate-300 cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                title="Reset S-Meter calibration to IARU standard (6.0 dB / S-unit)"
               >
                 <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
                 <span>Reset</span>
@@ -399,7 +398,6 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
                   key={preset.label}
                   type="button"
                   onClick={() => setDraftSMeterDbPerStep(preset.dbPerStep)}
-                  title={preset.hint}
                   aria-pressed={active}
                   className={`px-2 py-1 rounded border text-[11px] font-mono-tabular cursor-pointer transition-colors ${
                     active

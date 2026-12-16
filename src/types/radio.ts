@@ -23,6 +23,7 @@ export type RadioMode =
 
 export type WorkspaceModuleTab =
   | 'waterfall'
+  | 'aiqso'
   | 'cw'
   | 'rtty'
   | 'jtty'
@@ -34,6 +35,8 @@ export type WorkspaceModuleTab =
 export type AntennaId =
   | 'yagi5'
   | 'quad5'
+  | 'hexbeam'
+  | 'optibeam93'
   | 'steppir3'
   | 'dx10m'
   | 'dx12m'
@@ -81,6 +84,20 @@ export interface AntennaSpec {
   description: string;
 }
 
+export type Dr2wAreaId = 'europe' | 'africa' | 'n-america' | 's-america' | 'asia' | 'australia';
+
+export interface Dr2wLiveDataset {
+  area: Dr2wAreaId;
+  areaLabel: string;
+  utcHour: number;
+  ssn: number;
+  sfi: number;
+  bundleGeneratedText?: string;
+  fetchedAtUtc: string;
+  /** 18 rows (85N..-85S step 10) x 36 cols (-175W..175E step 10) = 648 DR2W SNR dB values per band */
+  bands: Record<BandId, number[]>;
+}
+
 export interface PropagationConditions {
   sfi: number; // Solar Flux Index: 65 - 250
   ssn?: number; // VOACAP Smoothed Sunspot Number (R12): 0 - 260
@@ -96,6 +113,7 @@ export interface PropagationConditions {
   observedAtUtc?: string;
   sourceLabel?: string;
   timestampMs?: number;
+  dr2wDataset?: Dr2wLiveDataset;
 }
 
 export interface QthLocation {
@@ -141,10 +159,15 @@ export interface SignalEvaluation {
   freqOffsetHz: number;
   propagationOpen: boolean;
   propagationReason: string;
+  propagationRating?: 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Aurora';
   reliabilityPct: number;
   mufMhz: number;
   fotMhz: number;
   lufMhz: number;
+  dr2wSnrDb?: number;
+  dr2wColor?: string;
+  dr2wSUnit?: string;
+  dr2wModeHint?: string;
 }
 
 export interface QsoEntry {
@@ -264,3 +287,62 @@ export interface AdminNotice {
   message: string;
   timestampUtc: string;
 }
+
+export type RoamingAiQsoStage =
+  | 'calling_cq'
+  | 'signal_report'
+  | 'ragchew'
+  | 'sign_off'
+  | 'complete';
+
+export interface RoamingAiQsoMessage {
+  id: string;
+  role: 'user' | 'ai';
+  callsign: string;
+  text: string;
+  cwText?: string;
+  rst?: string;
+  stage: RoamingAiQsoStage;
+  timestampUtc: string;
+}
+
+export interface RoamingAiState {
+  station: RemoteStation;
+  operatorId: string;
+  operatorName: string;
+  operatorGender: 'male' | 'female';
+  accentLang?: string;
+  locationLabel: string;
+  countryName: string;
+  rig: string;
+  antennaLabel: string;
+  status: 'calling_cq' | 'in_qso' | 'transmitting';
+  qsoStage: RoamingAiQsoStage;
+  activePartnerCallsign: string | null;
+  lastCqText: string;
+  roamIntervalMs: number;
+  nextRoamAtMs: number;
+  lastUpdatedUtc: string;
+  bandRatingLabel: string;
+}
+
+export interface RoamingAiQsoTurnResponse {
+  transcript: string;
+  replyText: string;
+  cwReplyText: string;
+  qsoStage: RoamingAiQsoStage;
+  rstGivenToUser: string;
+  readyToLog: boolean;
+  operatorNotes: string;
+  audioBase64: string;
+  audioMimeType: string;
+  audioSource?: 'gemini' | 'backup' | 'fallback';
+  noCopy?: boolean;
+  noCopyReason?: string;
+  recommendedBearingDeg?: number;
+  openBandsHint?: BandId[];
+  state: RoamingAiState;
+  history: RoamingAiQsoMessage[];
+}
+
+

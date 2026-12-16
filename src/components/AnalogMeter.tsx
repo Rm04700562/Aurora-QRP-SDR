@@ -92,7 +92,6 @@ export const AnalogMeter: React.FC<AnalogMeterProps> = ({
           ? 'bg-[#09121e] border-sky-400/45 shadow-[0_0_12px_rgba(125,211,252,0.18),inset_0_1px_0_rgba(186,230,253,0.16)]'
           : 'bg-[#0a0f17] border-[#233245] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
       }`}
-      title={subtitle}
     >
       {/* Classic Recessed Illuminated Meter Window */}
       <div

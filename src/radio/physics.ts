@@ -9,6 +9,26 @@ import {
   RemoteStation,
   SignalEvaluation,
 } from '../types/radio';
+import {
+  buildConditionsFromDr2wDataset,
+  deriveDr2w160mGrid,
+  deriveDr2w60mGrid,
+  getDr2wAreaSpec,
+  isLiveDr2wActive,
+  resolveNearestDr2wArea,
+  sampleDr2wGridSnrDb,
+  sfiFromDr2wSsn,
+} from './dr2wFeed';
+
+export {
+  buildConditionsFromDr2wDataset,
+  deriveDr2w160mGrid,
+  deriveDr2w60mGrid,
+  isLiveDr2wActive,
+  resolveNearestDr2wArea,
+  sampleDr2wGridSnrDb,
+  sfiFromDr2wSsn,
+};
 
 export const MIN_TX_POWER_W = 1.0;
 export const DEFAULT_TX_POWER_W = 15.0;
@@ -57,6 +77,36 @@ export const ANTENNAS: AntennaSpec[] = [
     bandwidthPct: 0.044,
     takeoffProfile: 'low-angle',
     description: '6-band full-wave cubical quad (40/20/17/15/12/10m): closed DC-grounded loops cut static QRN by 3.8 dB, delivering 12.5 dBi / 25 dB F/B on 20m-10m and 2-el 6.8 dBi beam performance on 40m.',
+  },
+  {
+    id: 'hexbeam',
+    name: '10m-40m Broadband Hexbeam',
+    shortName: 'Hexbeam',
+    isDirectional: true,
+    isRotatable: true,
+    forwardGainDbi: 6.6,
+    frontToBackDb: 18,
+    beamwidthDeg: 68,
+    resonantBands: ['10m', '12m', '15m', '17m', '20m', '30m', '40m'],
+    noiseRejectionDb: 2.1,
+    bandwidthPct: 0.055,
+    takeoffProfile: 'balanced',
+    description: '7-band rotatable G3TXQ broadband Hexbeam (40/30/20/17/15/12/10m): 6-spreader nested W-driven & C-reflector wire beam delivering 5.4-7.4 dBi forward gain, 13-20 dB F/B, clean side suppression, and flat <1.5:1 SWR across 10m-40m.',
+  },
+  {
+    id: 'optibeam93',
+    name: '9-3 Optibeam 3-Band Yagi (40-80m)',
+    shortName: 'OB9-3 40-80m',
+    isDirectional: true,
+    isRotatable: true,
+    forwardGainDbi: 12.5,
+    frontToBackDb: 26,
+    beamwidthDeg: 48,
+    resonantBands: ['40m', '60m', '80m'],
+    noiseRejectionDb: 3.2,
+    bandwidthPct: 0.032,
+    takeoffProfile: 'low-angle',
+    description: '9-element trap-free 3-band low-HF Yagi (40m/60m/80m @ 40m AGL): 4-el 40m (12.5 dBi, 26 dB F/B, 48°), 3-el 60m (11.4 dBi, 24 dB F/B, 54°), and 2-el 80m (9.8 dBi, 17 dB F/B, 64°) with low-angle DX launch and direct-coupled 50Ω coax feed.',
   },
   {
     id: 'steppir3',
@@ -304,35 +354,76 @@ export const ANTENNAS: AntennaSpec[] = [
 
 export const DEFAULT_PROPAGATION: PropagationConditions = {
   sfi: 148,
+  ssn: 116,
   kIndex: 2,
   aIndex: 9,
   auroraActive: false,
   sporadicE: false,
   greylineBoost: true,
-  utcHour: new Date().getUTCHours(),
+  utcHour: Number((new Date().getUTCHours() + new Date().getUTCMinutes() / 60).toFixed(2)),
   presetName: 'Hourly Solar Live',
   lastUpdatedUtc: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
   sourceLabel: 'Hourly Ionospheric Feed',
+  timestampMs: Date.now(),
 };
 
 export const PROPAGATION_PRESETS: Array<{ name: string; conditions: Omit<PropagationConditions, 'utcHour'> }> = [
   {
     name: 'Balanced DX',
-    conditions: { sfi: 148, kIndex: 2, aIndex: 9, auroraActive: false, sporadicE: false, greylineBoost: true, presetName: 'Balanced DX' },
+    conditions: { sfi: 148, ssn: 116, kIndex: 2, aIndex: 9, auroraActive: false, sporadicE: false, greylineBoost: true, presetName: 'Balanced DX' },
   },
   {
     name: 'Solar Max Opening',
-    conditions: { sfi: 220, kIndex: 1, aIndex: 5, auroraActive: false, sporadicE: true, greylineBoost: true, presetName: 'Solar Max Opening' },
+    conditions: { sfi: 220, ssn: 215, kIndex: 1, aIndex: 5, auroraActive: false, sporadicE: true, greylineBoost: true, presetName: 'Solar Max Opening' },
   },
   {
     name: 'Aurora Storm',
-    conditions: { sfi: 135, kIndex: 7, aIndex: 112, auroraActive: true, sporadicE: false, greylineBoost: false, presetName: 'Aurora Storm' },
+    conditions: { sfi: 135, ssn: 98, kIndex: 7, aIndex: 112, auroraActive: true, sporadicE: false, greylineBoost: false, presetName: 'Aurora Storm' },
   },
   {
     name: 'Quiet Low-Band Night',
-    conditions: { sfi: 82, kIndex: 1, aIndex: 4, auroraActive: false, sporadicE: false, greylineBoost: true, presetName: 'Quiet Low-Band Night' },
+    conditions: { sfi: 82, ssn: 25, kIndex: 1, aIndex: 4, auroraActive: false, sporadicE: false, greylineBoost: true, presetName: 'Quiet Low-Band Night' },
   },
 ];
+
+/**
+ * Applies a named DR2W propagation preset cleanly across all 10 HF bands,
+ * keeping SSN, simulated UTC hour (QTH-local afternoon for Solar Max, QTH-local night for Low-Band Night),
+ * and seasonal timestamp synchronized across every panel and map.
+ */
+export function applyPropagationPreset(
+  presetName: string,
+  current: PropagationConditions,
+  qthLonDeg = 0
+): PropagationConditions {
+  const preset = PROPAGATION_PRESETS.find((p) => p.name === presetName);
+  if (!preset) return current;
+  const safeTs =
+    typeof current.timestampMs === 'number' && Number.isFinite(current.timestampMs)
+      ? current.timestampMs
+      : Date.now();
+  const fallbackUtc = new Date(safeTs).getUTCHours() + new Date(safeTs).getUTCMinutes() / 60;
+  const baseUtc = Number.isFinite(current.utcHour) ? current.utcHour : fallbackUtc;
+  const safeLon = Number.isFinite(qthLonDeg) ? qthLonDeg : 0;
+  const localToUtc = (localHour: number) => (((localHour - safeLon / 15) % 24) + 24) % 24;
+  const nextUtcHour =
+    preset.name === 'Quiet Low-Band Night'
+      ? localToUtc(2)
+      : preset.name === 'Solar Max Opening'
+      ? localToUtc(14)
+      : preset.name === 'Balanced DX'
+      ? localToUtc(13)
+      : baseUtc;
+  return {
+    ...current,
+    ...preset.conditions,
+    ssn: preset.conditions.ssn ?? ssnFromSfi(preset.conditions.sfi),
+    utcHour: Number(Math.max(0, Math.min(23.9, nextUtcHour)).toFixed(2)),
+    timestampMs: safeTs,
+    sourceLabel: `Preset: ${preset.name}`,
+    dr2wDataset: undefined,
+  };
+}
 
 export function getBandSpec(bandId: BandId): BandSpec {
   return BANDS.find((b) => b.id === bandId) ?? BANDS[4]; // default 20m
@@ -365,6 +456,49 @@ export function getEffectiveAntennaBandPerformance(
       beamwidthDeg: 68,
       noiseRejectionDb: 3.1,
     };
+  }
+  if (antennaId === 'hexbeam') {
+    // Real-world 7-band 40m-10m G3TXQ broadband Hexbeam:
+    // Full 2-element W-driven + C-reflector wire geometry on 20m-10m (~6.6-7.4 dBi over ground, 18-20 dB F/B,
+    // 62°-68° beamwidth), with compact 2-element wire geometry on 30m (5.9 dBi, 15 dB F/B) and 40m (5.4 dBi, 13 dB F/B).
+    const hexBandTable: Record<
+      BandId,
+      { forwardGainDbi: number; frontToBackDb: number; beamwidthDeg: number; noiseRejectionDb: number }
+    > = {
+      '10m': { forwardGainDbi: 7.4, frontToBackDb: 20, beamwidthDeg: 62, noiseRejectionDb: 2.4 },
+      '12m': { forwardGainDbi: 7.2, frontToBackDb: 20, beamwidthDeg: 64, noiseRejectionDb: 2.4 },
+      '15m': { forwardGainDbi: 7.0, frontToBackDb: 19, beamwidthDeg: 65, noiseRejectionDb: 2.3 },
+      '17m': { forwardGainDbi: 6.8, frontToBackDb: 19, beamwidthDeg: 66, noiseRejectionDb: 2.2 },
+      '20m': { forwardGainDbi: 6.6, frontToBackDb: 18, beamwidthDeg: 68, noiseRejectionDb: 2.1 },
+      '30m': { forwardGainDbi: 5.9, frontToBackDb: 15, beamwidthDeg: 74, noiseRejectionDb: 1.8 },
+      '40m': { forwardGainDbi: 5.4, frontToBackDb: 13, beamwidthDeg: 78, noiseRejectionDb: 1.6 },
+      '60m': { forwardGainDbi: 4.0, frontToBackDb: 6, beamwidthDeg: 95, noiseRejectionDb: 0.8 },
+      '80m': { forwardGainDbi: 2.5, frontToBackDb: 3, beamwidthDeg: 115, noiseRejectionDb: 0.3 },
+      '160m': { forwardGainDbi: 1.2, frontToBackDb: 2, beamwidthDeg: 130, noiseRejectionDb: 0.0 },
+    };
+    return hexBandTable[bandId];
+  }
+  if (antennaId === 'optibeam93') {
+    // Real-world 9-element trap-free 3-band low-HF OptiBeam Yagi (40m/60m/80m @ ~40m AGL):
+    // 4 active elements on 40m (12.5 dBi, 26 dB F/B, 48° BW), 3 active elements on 60m
+    // (11.4 dBi, 24 dB F/B, 54° BW), and 2 active elements on 80m (9.8 dBi, 17 dB F/B, 64° BW).
+    // Off-band upper HF (10m-30m) and 160m degrade sharply in gain, pattern, and F/B.
+    const ob93BandTable: Record<
+      BandId,
+      { forwardGainDbi: number; frontToBackDb: number; beamwidthDeg: number; noiseRejectionDb: number }
+    > = {
+      '40m': { forwardGainDbi: 12.5, frontToBackDb: 26, beamwidthDeg: 48, noiseRejectionDb: 3.2 },
+      '60m': { forwardGainDbi: 11.4, frontToBackDb: 24, beamwidthDeg: 54, noiseRejectionDb: 2.9 },
+      '80m': { forwardGainDbi: 9.8, frontToBackDb: 17, beamwidthDeg: 64, noiseRejectionDb: 2.4 },
+      '30m': { forwardGainDbi: 3.8, frontToBackDb: 5, beamwidthDeg: 92, noiseRejectionDb: 0.6 },
+      '20m': { forwardGainDbi: 3.2, frontToBackDb: 4, beamwidthDeg: 105, noiseRejectionDb: 0.3 },
+      '17m': { forwardGainDbi: 2.8, frontToBackDb: 3, beamwidthDeg: 112, noiseRejectionDb: 0.2 },
+      '15m': { forwardGainDbi: 2.4, frontToBackDb: 3, beamwidthDeg: 118, noiseRejectionDb: 0.1 },
+      '12m': { forwardGainDbi: 2.0, frontToBackDb: 2, beamwidthDeg: 122, noiseRejectionDb: 0.0 },
+      '10m': { forwardGainDbi: 1.8, frontToBackDb: 2, beamwidthDeg: 126, noiseRejectionDb: 0.0 },
+      '160m': { forwardGainDbi: 1.6, frontToBackDb: 2, beamwidthDeg: 128, noiseRejectionDb: 0.0 },
+    };
+    return ob93BandTable[bandId];
   }
   if (antennaId === 'idcVertical') {
     // 165 ft Inverted Discone (IDC) vertical: ~3.3 dBi nominal mid/upper-HF omni gain,
@@ -512,6 +646,36 @@ export function computeAntennaTakeoffBonusDb(
     return 0.4;
   }
 
+  if (ant.id === 'hexbeam') {
+    const isTargetBand = ant.resonantBands.includes(bandId);
+    if (!isTargetBand) return -2.5;
+    if (bandId === '40m' || bandId === '30m') {
+      // At typical 35-45 ft mast height (~0.25-0.35 wavelength on 40m/30m), Hexbeam launches versatile
+      // mid-to-low angle skywave: strong regional/medium skip plus directional DX reach.
+      if (isLongDx) return 1.4;
+      if (isShortHop) return 1.2;
+      return 0.9;
+    }
+    // On 20m-10m (~0.5-1.0 wavelength high), Hexbeam launches crisp low-angle DX energy cleanly.
+    if (isLongDx) return 2.0;
+    if (isShortHop) return -0.3;
+    return 0.7;
+  }
+
+  if (ant.id === 'optibeam93') {
+    const isTargetBand = ant.resonantBands.includes(bandId);
+    if (!isTargetBand) return -3.0;
+    // Mounted at ~40m AGL (~1.0λ on 40m, ~0.7λ on 60m, ~0.5λ on 80m):
+    // strong low-angle intercontinental DX launch while preserving solid regional/medium-range skip.
+    if (isLongDx) {
+      return bandId === '40m' ? 2.9 : bandId === '60m' ? 2.6 : 2.4;
+    }
+    if (isShortHop) {
+      return bandId === '80m' ? 0.8 : bandId === '60m' ? 0.4 : -0.4;
+    }
+    return 1.2;
+  }
+
   if (ant.id.startsWith('dx')) {
     const isTargetBand = ant.resonantBands.includes(bandId);
     if (!isTargetBand) return -3.5;
@@ -561,7 +725,10 @@ export function computeAntennaGainDb(
     ? 0
     : ant.id.startsWith('dx')
     ? -13.0
-    : (antennaId === 'yagi5' || antennaId === 'quad5') && (bandId === '80m' || bandId === '160m')
+    : antennaId === 'optibeam93'
+    ? -10.5
+    : (antennaId === 'yagi5' || antennaId === 'quad5' || antennaId === 'hexbeam' || antennaId === 'steppir3') &&
+      (bandId === '80m' || bandId === '160m')
     ? -11.5
     : -4.5;
 
@@ -586,14 +753,15 @@ export function computeAntennaGainDb(
     return perf.forwardGainDbi + attenuation + resonantBonus;
   }
 
-  // Yagi / Quad / SteppIR realistic main lobe + minor side ripple + deep F/B rear rejection
+  // Yagi / Quad / Hexbeam / OptiBeam / SteppIR realistic main lobe + side pattern + deep F/B rear rejection
   if (offAxis <= halfBeam) {
     const t = offAxis / halfBeam;
     return perf.forwardGainDbi - 3 * t * t + resonantBonus;
   }
   const backFraction = Math.min(1, (offAxis - halfBeam) / (180 - halfBeam));
-  // Realistic minor side lobe bump around ~115° before rear F/B minimum (quads exhibit cleaner side suppression)
-  const sideRippleAmp = antennaId === 'quad5' ? 0.9 : 1.4;
+  // Broadband G3TXQ Hexbeam and trap-free OptiBeam have clean cardioid/Yagi patterns with low side-lobe ripple
+  const sideRippleAmp =
+    antennaId === 'hexbeam' ? 0.35 : antennaId === 'optibeam93' ? 0.75 : antennaId === 'quad5' ? 0.9 : 1.4;
   const sideLobeRipple = Math.sin(backFraction * Math.PI * 2) * sideRippleAmp;
   const dropDb = Math.max(3, 3 + (perf.frontToBackDb - 3) * Math.pow(backFraction, 0.85) - sideLobeRipple);
   return perf.forwardGainDbi - dropDb + resonantBonus;
@@ -623,6 +791,12 @@ export function computeSwr(
     if (antennaId === 'quad5' && bandId === '40m') {
       // 40m full-wave quad loop spans 300 kHz (~4.2% BW), showing moderate band-edge rise
       qScale = 0.78;
+    } else if (antennaId === 'hexbeam' && isResonant) {
+      // G3TXQ broadband Hexbeam maintains flat <1.5:1 SWR across 20m-10m & 30m, with gentle rise at 40m edges
+      qScale = bandId === '40m' ? 0.34 : 0.22;
+    } else if (antennaId === 'optibeam93' && isResonant) {
+      // Trap-free direct-coupled OptiBeam stays flat across 40m & 60m, with realistic higher-Q rise at 80m band edges
+      qScale = bandId === '80m' ? 0.72 : bandId === '40m' ? 0.28 : 0.18;
     }
     detunePenalty = fracFromCenter * fracFromCenter * qScale;
   }
@@ -638,7 +812,23 @@ export function computeSwr(
   }
 
   let resonantBase =
-    antennaId === 'quad5' ? (bandId === '40m' ? 1.24 : 1.12) : ant.id.startsWith('dx') ? 1.10 : 1.18;
+    antennaId === 'quad5'
+      ? bandId === '40m'
+        ? 1.24
+        : 1.12
+      : antennaId === 'hexbeam'
+      ? bandId === '40m'
+        ? 1.22
+        : bandId === '30m'
+        ? 1.18
+        : 1.16
+      : antennaId === 'optibeam93'
+      ? bandId === '80m'
+        ? 1.16
+        : 1.12
+      : ant.id.startsWith('dx')
+      ? 1.10
+      : 1.18;
   if (antennaId === 'idcVertical') {
     resonantBase =
       bandId === '160m'
@@ -657,8 +847,14 @@ export function computeSwr(
       const targetBand = getBandSpec(ant.resonantBands[0]);
       const ratio = Math.max(targetBand.centerMhz / band.centerMhz, band.centerMhz / targetBand.centerMhz);
       mismatchPenalty = Math.min(5.2, 1.4 + (ratio - 1) * 1.45);
-    } else if ((antennaId === 'yagi5' || antennaId === 'quad5') && (bandId === '80m' || bandId === '160m')) {
-      mismatchPenalty = antennaId === 'quad5' ? 3.4 : 3.1;
+    } else if (antennaId === 'optibeam93') {
+      mismatchPenalty = bandId === '160m' ? 3.2 : 2.6;
+    } else if (
+      (antennaId === 'yagi5' || antennaId === 'quad5' || antennaId === 'hexbeam' || antennaId === 'steppir3') &&
+      (bandId === '80m' || bandId === '160m')
+    ) {
+      mismatchPenalty =
+        antennaId === 'quad5' ? 3.4 : antennaId === 'yagi5' ? 3.1 : antennaId === 'hexbeam' ? 3.0 : 2.8;
     } else if (antennaId === 'vertical' && bandId === '160m') {
       mismatchPenalty = 2.2;
     }
@@ -673,6 +869,21 @@ export function computeSwr(
 }
 
 export const SWR_RED_THRESHOLD = 1.6;
+
+/**
+ * Computes realistic RF receive attenuation in dB from feedline/antenna impedance mismatch (VSWR),
+ * combining return-loss reflection and standing-wave coax attenuation.
+ */
+export function computeSwrRxLossDb(swr?: number): number {
+  if (typeof swr !== 'number' || !Number.isFinite(swr) || swr <= 1.15) {
+    return 0;
+  }
+  const clamped = Math.max(1.0, Math.min(20, swr));
+  const gamma = (clamped - 1) / (clamped + 1);
+  const reflectionLossDb = -10 * Math.log10(Math.max(0.05, 1 - gamma * gamma));
+  const coaxStandingWaveLossDb = Math.max(0, clamped - 1.15) * 0.45;
+  return Number(Math.min(14, reflectionLossDb + coaxStandingWaveLossDb).toFixed(2));
+}
 
 export function isSwrHigh(swr: number): boolean {
   return Number.isFinite(swr) && swr > SWR_RED_THRESHOLD;
@@ -753,10 +964,14 @@ export function getSolarDeclinationDeg(nowMs = Date.now()): number {
 }
 
 export function getSubsolarPoint(utcHour: number, timestampMs = Date.now()): { lat: number; lon: number } {
-  const rawLon = (12 - utcHour) * 15;
+  const safeTs = Number.isFinite(timestampMs) ? timestampMs : Date.now();
+  const safeUtcHour = Number.isFinite(utcHour)
+    ? utcHour
+    : new Date(safeTs).getUTCHours() + new Date(safeTs).getUTCMinutes() / 60;
+  const rawLon = (12 - safeUtcHour) * 15;
   const wrappedLon = ((((rawLon + 180) % 360) + 360) % 360) - 180;
   return {
-    lat: getSolarDeclinationDeg(timestampMs),
+    lat: getSolarDeclinationDeg(safeTs),
     lon: Number(wrappedLon.toFixed(2)),
   };
 }
@@ -831,31 +1046,209 @@ export function computeMufMhz(
   lonDeg?: number
 ): number {
   const solarFactor = 9.5 + (conditions.sfi - 65) * 0.13;
+  const safeUtcHour = Number.isFinite(conditions.utcHour) ? conditions.utcHour : 12;
   const localSolarHour =
     typeof lonDeg === 'number' && Number.isFinite(lonDeg)
-      ? (((conditions.utcHour + lonDeg / 15) % 24) + 24) % 24
-      : conditions.utcHour;
+      ? (((safeUtcHour + lonDeg / 15) % 24) + 24) % 24
+      : safeUtcHour;
   const daytimeBoost = 1 + 0.32 * Math.cos(((localSolarHour - 13) / 12) * Math.PI);
   const stormDepression = Math.max(0.45, 1 - conditions.kIndex * 0.055);
   const latFactor = Math.max(0.7, 1.1 - midLatAbs * 0.004);
   return Number(Math.max(4.5, solarFactor * daytimeBoost * stormDepression * latFactor).toFixed(1));
 }
 
+export function computeBandNoiseDbm(
+  bandId: BandId,
+  conditions: PropagationConditions
+): number {
+  const band = getBandSpec(bandId);
+  const bandNoiseBase = -124 + Math.max(0, (14 - band.centerMhz) * 1.15);
+  const stormNoise = conditions.kIndex * 1.3 + (conditions.auroraActive ? 4 : 0);
+  return Number((bandNoiseBase + stormNoise).toFixed(1));
+}
+
+function destinationPointFromQth(
+  origin: { lat: number; lon: number },
+  bearingDeg: number,
+  distanceKm: number
+): { lat: number; lon: number } {
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const toDeg = (r: number) => (r * 180) / Math.PI;
+  const angDist = distanceKm / EARTH_RADIUS_KM;
+  const brng = toRad(bearingDeg);
+  const lat1 = toRad(origin.lat);
+  const lon1 = toRad(origin.lon);
+
+  const sinLat2 = Math.sin(lat1) * Math.cos(angDist) + Math.cos(lat1) * Math.sin(angDist) * Math.cos(brng);
+  const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+  const lon2 =
+    lon1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(angDist) * Math.cos(lat1),
+      Math.cos(angDist) - Math.sin(lat1) * Math.sin(lat2)
+    );
+  const wrappedLon = ((((toDeg(lon2) + 180) % 360) + 360) % 360) - 180;
+  return {
+    lat: Number(Math.max(-85, Math.min(85, toDeg(lat2))).toFixed(2)),
+    lon: Number(wrappedLon.toFixed(2)),
+  };
+}
+
+const BAND_PROBE_AZIMUTHS_DEG = [0, 45, 90, 135, 180, 225, 270, 315] as const;
+const BAND_PROBE_RINGS = [
+  { distKm: 1450, areaWeight: 1, esWeight: 2 },
+  { distKm: 2450, areaWeight: 1, esWeight: 2 },
+  { distKm: 4200, areaWeight: 2, esWeight: 2 },
+  { distKm: 6800, areaWeight: 3, esWeight: 3 },
+  { distKm: 9800, areaWeight: 3, esWeight: 3 },
+] as const;
+
 export function evaluateBandCondition(
   bandId: BandId,
   conditions: PropagationConditions,
-  qth?: { lat: number; lon: number }
-): { rating: 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Aurora'; mufMhz: number; noiseDbm: number } {
-  const band = getBandSpec(bandId);
+  qth?: { lat: number; lon: number; grid?: string },
+  options?: {
+    powerW?: number;
+    antennaId?: AntennaId;
+    rotorHeadingDeg?: number;
+    swr?: number;
+  }
+): {
+  rating: 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Aurora';
+  mufMhz: number;
+  noiseDbm: number;
+  reliabilityPct: number;
+  dr2wSnrDb: number;
+  dr2wColor: string;
+  dr2wSUnit: string;
+  dr2wModeHint: string;
+} {
   const lat = qth?.lat ?? 32;
   const lon = qth?.lon ?? 0;
+  const originQth: QthLocation = {
+    lat,
+    lon,
+    grid: qth?.grid ?? maidenheadFromLatLon(lat, lon),
+  };
+  const noiseDbm = computeBandNoiseDbm(bandId, conditions);
+  const powerW = options?.powerW ?? 100;
+  const antSpec = options?.antennaId ? getAntennaSpec(options.antennaId) : null;
+  const rotorHeadingDeg =
+    typeof options?.rotorHeadingDeg === 'number' && Number.isFinite(options.rotorHeadingDeg)
+      ? ((options.rotorHeadingDeg % 360) + 360) % 360
+      : 0;
+  const antennaOpts = options?.antennaId
+    ? {
+        antennaId: options.antennaId,
+        rotorHeadingDeg,
+        swr: options.swr,
+      }
+    : undefined;
+  const isUnidirectional = Boolean(antSpec?.isDirectional && !antSpec.isBidirectional);
+  const baseAzimuth = antSpec?.isRotatable && antSpec.isDirectional ? rotorHeadingDeg : 0;
 
-  const bandNoiseBase = -124 + Math.max(0, (14 - band.centerMhz) * 1.15);
-  const stormNoise = conditions.kIndex * 1.3 + (conditions.auroraActive ? 4 : 0);
-  const noiseDbm = Number((bandNoiseBase + stormNoise).toFixed(1));
+  const allProbes: Array<{
+    reliabilityPct: number;
+    mufMhz: number;
+    dr2wSnrDb: number;
+    isAurora: boolean;
+    circuitOpen: boolean;
+    azOffset: number;
+    distKm: number;
+  }> = [];
 
-  const cell = evaluateGlobalPropagationCell(lat, lon, bandId, conditions);
-  return { rating: cell.rating, mufMhz: cell.mufMhz, noiseDbm };
+  const hasEsMode = conditions.sporadicE && getBandSpec(bandId).centerMhz >= 14;
+
+  for (const ring of BAND_PROBE_RINGS) {
+    const copies = hasEsMode ? ring.esWeight : ring.areaWeight;
+    for (const azOffset of BAND_PROBE_AZIMUTHS_DEG) {
+      const az = (baseAzimuth + azOffset) % 360;
+      const dest = destinationPointFromQth(originQth, az, ring.distKm);
+      const ev = evaluateVoacapCoverageFromQth(
+        originQth,
+        dest.lat,
+        dest.lon,
+        bandId,
+        conditions,
+        powerW,
+        antennaOpts
+      );
+      for (let w = 0; w < copies; w++) {
+        allProbes.push({
+          reliabilityPct: ev.reliabilityPct,
+          mufMhz: ev.mufMhz,
+          dr2wSnrDb: ev.dr2wSnrDb,
+          isAurora: ev.rating === 'Aurora',
+          circuitOpen: ev.circuitOpen,
+          azOffset,
+          distKm: ring.distKm,
+        });
+      }
+    }
+  }
+
+  // Unidirectional antennas (Yagi, Hexbeam, Quad, OptiBeam) focus the operator's band selector
+  // onto the aimed forward beam corridor (±45°), while omni/dipole antennas sample all 360° horizons.
+  const activePool = isUnidirectional
+    ? allProbes.filter((p) => p.azOffset === 0 || p.azOffset === 45 || p.azOffset === 315)
+    : allProbes;
+
+  const totalAur = allProbes.filter((p) => p.isAurora).length;
+  const poolAur = activePool.filter((p) => p.isAurora).length;
+  const poolOpen = activePool.filter((p) => p.circuitOpen).length;
+  const aurFrac = totalAur / Math.max(1, allProbes.length);
+  const poolAurFrac = poolAur / Math.max(1, activePool.length);
+  const openFrac = poolOpen / Math.max(1, activePool.length);
+
+  const isAurora =
+    poolAurFrac >= 0.5 ||
+    aurFrac >= 0.5 ||
+    (conditions.auroraActive && conditions.kIndex >= 6 && aurFrac >= 0.20) ||
+    (conditions.kIndex >= 6 && aurFrac >= 0.25 && openFrac < 0.35);
+
+  // Paired sorting keeps reliability, MUF, and DR2W SNR locked to actual open skywave paths (and true horizon MUF when closed)
+  const sorted = [...activePool].sort(
+    (a, b) =>
+      b.reliabilityPct - a.reliabilityPct ||
+      b.dr2wSnrDb - a.dr2wSnrDb ||
+      b.mufMhz - a.mufMhz
+  );
+  // If only local/regional paths (<= 2500 km) are open while 95%+ of global DX (>= 4000 km) is closed (midday D-layer),
+  // broaden the slice so the band pill mirrors actual global DR2W map coverage rather than over-reporting short-hop NVIS as +50 dB.
+  const openLongDxCount = activePool.filter((p) => p.circuitOpen && p.distKm >= 4000).length;
+  const localOnlyNvisOpening =
+    !hasEsMode && poolOpen > 0 && openFrac <= 0.32 && openLongDxCount <= Math.ceil(activePool.length * 0.04);
+  const baseSliceFrac = isUnidirectional ? 0.35 : 0.22;
+  const sliceFrac = localOnlyNvisOpening ? (isUnidirectional ? 0.50 : 0.38) : baseSliceFrac;
+  const sliceCount = Math.max(4, Math.min(sorted.length, Math.round(sorted.length * sliceFrac)));
+  const topSlice = sorted.slice(0, sliceCount);
+
+  const topRel = topSlice.reduce((sum, p) => sum + p.reliabilityPct, 0) / topSlice.length;
+  const representativeMuf = topSlice.reduce((sum, p) => sum + p.mufMhz, 0) / topSlice.length;
+  const representativeDr2wSnr = topSlice.reduce((sum, p) => sum + p.dr2wSnrDb, 0) / topSlice.length;
+
+  const reliabilityPct = Math.round(topRel);
+  const dr2wSnrDb = isAurora ? Math.min(6, Math.round(representativeDr2wSnr)) : Math.round(representativeDr2wSnr);
+  const rating: PropagationRating = isAurora
+    ? 'Aurora'
+    : reliabilityPct >= 80
+    ? 'Excellent'
+    : reliabilityPct >= 55
+    ? 'Good'
+    : reliabilityPct >= 25
+    ? 'Fair'
+    : 'Poor';
+
+  return {
+    rating,
+    mufMhz: Number(representativeMuf.toFixed(1)),
+    noiseDbm,
+    reliabilityPct,
+    dr2wSnrDb,
+    dr2wColor: dr2wSnrToHexColor(dr2wSnrDb, isAurora),
+    dr2wSUnit: dr2wSnrToSUnit(dr2wSnrDb, isAurora),
+    dr2wModeHint: dr2wSnrToModeHint(dr2wSnrDb, isAurora),
+  };
 }
 
 export type PropagationRating = 'Excellent' | 'Good' | 'Fair' | 'Poor' | 'Aurora';
@@ -909,6 +1302,173 @@ export function getLeftBandButtonClass(active: boolean): string {
   return active
     ? 'bg-black border-sky-400 text-sky-300 font-bold ring-1 ring-sky-400/70 shadow-[0_0_8px_rgba(56,189,248,0.3)]'
     : 'bg-black border-[#1f3045] text-slate-300 hover:border-sky-400/60 hover:text-white';
+}
+
+/**
+ * DR2W DX Propagation (VOACAPL / ITU-R P.533) pseudo-color thermal SNR scale (0 dB -> 52+ dB).
+ * Dark Navy Blue (0 dB closed/noise) -> Blue (10 dB) -> Cyan (18 dB) -> Green (26 dB)
+ * -> Yellow (34 dB) -> Orange (41 dB) -> Red (47 dB) -> Dark Crimson Red (52+ dB strong DX).
+ */
+export const DR2W_SNR_STOPS: ReadonlyArray<{ snrDb: number; rgb: [number, number, number]; hex: string }> = [
+  { snrDb: 0, rgb: [11, 29, 110], hex: '#0b1d6e' },
+  { snrDb: 10, rgb: [29, 78, 216], hex: '#1d4ed8' },
+  { snrDb: 18, rgb: [6, 182, 212], hex: '#06b6d4' },
+  { snrDb: 26, rgb: [34, 197, 94], hex: '#22c55e' },
+  { snrDb: 34, rgb: [234, 179, 8], hex: '#eab308' },
+  { snrDb: 41, rgb: [249, 115, 22], hex: '#f97316' },
+  { snrDb: 47, rgb: [239, 68, 68], hex: '#ef4444' },
+  { snrDb: 52, rgb: [153, 27, 27], hex: '#991b1b' },
+];
+
+export const DR2W_AURORA_HEX = '#9333ea';
+
+export const DR2W_COLORBAR_GRADIENT =
+  'linear-gradient(90deg, #0b1d6e 0%, #1d4ed8 19%, #06b6d4 35%, #22c55e 50%, #eab308 65%, #f97316 79%, #ef4444 90%, #991b1b 100%)';
+
+/**
+ * Computes the DR2W / VOACAPL Area SNR (0..55 dB scale) from underlying VOACAP circuit
+ * reliability, 2.7 kHz link SNR, and active circuit state.
+ */
+export function computeDr2wAreaSnrDb(params: {
+  snrDb: number;
+  reliabilityPct: number;
+  circuitOpen: boolean;
+  rating: PropagationRating;
+}): number {
+  const { snrDb, reliabilityPct, circuitOpen, rating } = params;
+  if (rating === 'Aurora' || !circuitOpen || reliabilityPct < 18) {
+    return Math.max(0, Math.min(8, Math.round(reliabilityPct * 0.42)));
+  }
+  const relBase = 10 + ((Math.min(99, reliabilityPct) - 18) / 81) * 38;
+  const linkAdjustment = Math.max(-10, Math.min(12, (snrDb - 42) * 0.22));
+  return Math.round(Math.max(0, Math.min(55, relBase + linkAdjustment)));
+}
+
+/**
+ * Maps a DR2W SNR value (0..55 dB) to a smooth interpolated hex color on the classic
+ * DR2W DX Propagation pseudo-color thermal spectrum (Dark Blue -> Cyan -> Green -> Yellow -> Red -> Dark Red).
+ */
+export function dr2wSnrToHexColor(dr2wSnrDb: number, isAurora = false): string {
+  if (isAurora) return DR2W_AURORA_HEX;
+  const clamped = Math.max(0, Math.min(52, Number.isFinite(dr2wSnrDb) ? dr2wSnrDb : 0));
+  for (let i = 0; i < DR2W_SNR_STOPS.length - 1; i++) {
+    const a = DR2W_SNR_STOPS[i];
+    const b = DR2W_SNR_STOPS[i + 1];
+    if (clamped >= a.snrDb && clamped <= b.snrDb) {
+      const t = (clamped - a.snrDb) / Math.max(1, b.snrDb - a.snrDb);
+      const r = Math.round(a.rgb[0] + (b.rgb[0] - a.rgb[0]) * t);
+      const g = Math.round(a.rgb[1] + (b.rgb[1] - a.rgb[1]) * t);
+      const bl = Math.round(a.rgb[2] + (b.rgb[2] - a.rgb[2]) * t);
+      return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${bl.toString(16).padStart(2, '0')}`;
+    }
+  }
+  return DR2W_SNR_STOPS[DR2W_SNR_STOPS.length - 1].hex;
+}
+
+export function dr2wSnrToSUnit(dr2wSnrDb: number, isAurora = false): string {
+  if (isAurora) return 'AUR';
+  if (dr2wSnrDb >= 50) return 'S9+20';
+  if (dr2wSnrDb >= 44) return 'S9+10';
+  if (dr2wSnrDb >= 38) return 'S9';
+  if (dr2wSnrDb >= 31) return 'S7';
+  if (dr2wSnrDb >= 24) return 'S5';
+  if (dr2wSnrDb >= 16) return 'S3';
+  if (dr2wSnrDb >= 9) return 'S1';
+  return 'S0';
+}
+
+export function dr2wSnrToModeHint(dr2wSnrDb: number, isAurora = false): string {
+  if (isAurora) return 'Aurora Blackout';
+  if (dr2wSnrDb >= 32) return 'SSB / CW / FT8';
+  if (dr2wSnrDb >= 20) return 'CW / FT8 / Weak SSB';
+  if (dr2wSnrDb >= 10) return 'FT8 / CW Only';
+  return 'Closed';
+}
+
+/**
+ * DR2W-themed UI tokens for top-right band selectors, map badges, and regional cards,
+ * strictly aligned with the DR2W 0..50+ dB thermal SNR map palette.
+ */
+export function getDr2wBandStyle(
+  dr2wSnrDb: number,
+  rating: PropagationRating
+): {
+  snrLabel: string;
+  short: string;
+  hex: string;
+  text: string;
+  cell: string;
+  activeCell: string;
+  badge: string;
+} {
+  const isAurora = rating === 'Aurora';
+  const hex = dr2wSnrToHexColor(dr2wSnrDb, isAurora);
+  const snrLabel = isAurora ? 'AUR' : `+${Math.max(0, Math.round(dr2wSnrDb))}dB`;
+
+  if (isAurora) {
+    return {
+      snrLabel,
+      short: 'AUR',
+      hex,
+      text: 'text-purple-300',
+      cell: 'bg-purple-600/25 border-purple-400/65 text-purple-200',
+      activeCell: 'bg-purple-600/45 border-purple-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_8px_rgba(147,51,234,0.5)]',
+      badge: 'text-purple-200 border-purple-400/55 bg-purple-600/20',
+    };
+  }
+  if (dr2wSnrDb >= 44) {
+    return {
+      snrLabel,
+      short: 'DX++',
+      hex,
+      text: 'text-red-300',
+      cell: 'bg-red-600/30 border-red-400/75 text-red-200',
+      activeCell: 'bg-red-600/55 border-red-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_9px_rgba(239,68,68,0.55)]',
+      badge: 'text-red-200 border-red-400/60 bg-red-600/22',
+    };
+  }
+  if (dr2wSnrDb >= 35) {
+    return {
+      snrLabel,
+      short: 'OPEN',
+      hex,
+      text: 'text-orange-300',
+      cell: 'bg-orange-500/24 border-orange-400/65 text-orange-200',
+      activeCell: 'bg-orange-500/45 border-orange-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_8px_rgba(249,115,22,0.5)]',
+      badge: 'text-orange-200 border-orange-400/55 bg-orange-500/20',
+    };
+  }
+  if (dr2wSnrDb >= 24) {
+    return {
+      snrLabel,
+      short: 'FAIR',
+      hex,
+      text: 'text-emerald-300',
+      cell: 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200',
+      activeCell: 'bg-emerald-500/40 border-emerald-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_8px_rgba(34,197,94,0.45)]',
+      badge: 'text-emerald-200 border-emerald-400/50 bg-emerald-500/18',
+    };
+  }
+  if (dr2wSnrDb >= 12) {
+    return {
+      snrLabel,
+      short: 'WEAK',
+      hex,
+      text: 'text-cyan-300',
+      cell: 'bg-cyan-600/20 border-cyan-400/55 text-cyan-200',
+      activeCell: 'bg-cyan-600/42 border-cyan-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_8px_rgba(6,182,212,0.45)]',
+      badge: 'text-cyan-200 border-cyan-400/50 bg-cyan-600/18',
+    };
+  }
+  return {
+    snrLabel,
+    short: 'CLOS',
+    hex,
+    text: 'text-blue-300',
+    cell: 'bg-blue-900/35 border-blue-500/45 text-blue-300',
+    activeCell: 'bg-blue-800/55 border-blue-300 text-white ring-1 ring-white/90 font-bold shadow-[0_0_8px_rgba(29,78,216,0.45)]',
+    badge: 'text-blue-300 border-blue-500/45 bg-blue-900/30',
+  };
 }
 
 /**
@@ -1110,14 +1670,53 @@ export function computeHourlyPropagationSnapshot(
     kIndex,
     aIndex,
     auroraActive: kIndex >= 5,
-    sporadicE: (hourBucket % 5 === 0) || sfi >= 165,
+    sporadicE: kIndex <= 2 && (sfi >= 175 || (sfi >= 145 && hourBucket % 6 === 0)),
     greylineBoost: true,
     utcHour: Number(utcHour.toFixed(2)),
-    presetName: hasLiveSfi || hasLiveK ? 'NOAA Hourly Live' : 'Hourly Solar Live',
+    presetName: hasLiveSfi || hasLiveK ? 'DR2W NOAA Live' : 'DR2W Hourly Solar',
     lastUpdatedUtc: stamp,
     nextUpdateUtc: getNextTopOfHourUtcLabel(nowMs),
     observedAtUtc: liveSwpc?.observedAtUtc,
     sourceLabel: hasLiveSfi || hasLiveK ? 'NOAA SWPC Hourly' : 'Hourly Solar Model',
+    timestampMs: nowMs,
+  };
+}
+
+/**
+ * Advances `utcHour` and `timestampMs` in real time when running on a live hourly/NOAA
+ * DR2W propagation feed, while leaving manual presets (`Solar Max Opening`,
+ * `Quiet Low-Band Night`, `Aurora Storm`, `Balanced DX`, `Custom`) and Operator Overrides intact.
+ */
+export function syncLivePropagationClock(
+  conditions: PropagationConditions,
+  nowMs = Date.now()
+): PropagationConditions {
+  const isLiveFeed =
+    conditions.sourceLabel !== 'Operator Override' &&
+    (conditions.presetName === 'DR2W Live' ||
+      conditions.presetName === 'DR2W NOAA Live' ||
+      conditions.presetName === 'DR2W Hourly Solar' ||
+      conditions.presetName === 'Hourly Solar Live');
+  if (!isLiveFeed) {
+    return conditions;
+  }
+  const d = new Date(nowMs);
+  // If the operator scrubbed UTC hour to inspect another published DR2W hour, keep that hour pinned
+  if (
+    conditions.dr2wDataset &&
+    conditions.dr2wDataset.utcHour !== d.getUTCHours()
+  ) {
+    return conditions;
+  }
+  const nextUtcHour = Number((d.getUTCHours() + d.getUTCMinutes() / 60).toFixed(2));
+  const sameHour = Number.isFinite(conditions.utcHour) && Math.abs(conditions.utcHour - nextUtcHour) < 0.01;
+  const sameTs = typeof conditions.timestampMs === 'number' && Math.abs(nowMs - conditions.timestampMs) < 30_000;
+  if (sameHour && sameTs) {
+    return conditions;
+  }
+  return {
+    ...conditions,
+    utcHour: nextUtcHour,
     timestampMs: nowMs,
   };
 }
@@ -1141,8 +1740,9 @@ export function computeSolarZenithCos(
 }
 
 /**
- * Evaluates regional HF propagation quality at a geographic coordinate for color-coding
- * the global propagation map across bands and hourly conditions.
+ * Evaluates regional HF propagation quality at a geographic coordinate using the unified
+ * DR2W / VOACAP ITU-R P.533 model (foF2, M(2400)F2 MUF/FOT/HPF, Chapman D-layer LUF,
+ * Sporadic-E, Greyline ducting, and auroral oval).
  */
 export function evaluateGlobalPropagationCell(
   lat: number,
@@ -1155,47 +1755,79 @@ export function evaluateGlobalPropagationCell(
   const isDaylight = solarZenithCos > 0.05;
   const isGreyline = Math.abs(solarZenithCos) <= 0.22;
   const absLat = Math.abs(lat);
+  const solarDeclDeg = getSolarDeclinationDeg(conditions.timestampMs);
+  const ssn =
+    typeof conditions.ssn === 'number' && Number.isFinite(conditions.ssn)
+      ? Math.round(conditions.ssn)
+      : ssnFromSfi(conditions.sfi);
 
-  // Local F2 MUF responds strongly to solar illumination & SFI, penalized by K-index
-  const solarFactor = 9.4 + (conditions.sfi - 65) * 0.138;
-  const illumFactor = 0.78 + Math.max(-0.24, Math.min(0.46, solarZenithCos * 0.5));
-  const stormDepression = Math.max(0.42, 1 - conditions.kIndex * 0.058);
-  const latFactor = absLat <= 28 ? 1.12 : Math.max(0.64, 1.08 - (absLat - 28) * 0.0055);
-  const mufMhz = Number(Math.max(4.5, solarFactor * illumFactor * stormDepression * latFactor).toFixed(1));
+  // Unified VOACAP F2 MUF for a standard 2400 km regional 1F2 skip
+  const mufMhz = Number(
+    computeVoacapControlPointMuf(
+      absLat,
+      solarZenithCos,
+      2400,
+      conditions.sfi,
+      ssn,
+      conditions.kIndex,
+      lat,
+      solarDeclDeg
+    ).toFixed(1)
+  );
+  const fotMhz = mufMhz * 0.85;
+  const hpfMhz = mufMhz * 1.15;
 
-  // Polar auroral oval absorption & flutter
-  if (absLat >= 58 && (conditions.auroraActive || conditions.kIndex >= 5)) {
+  // Polar auroral oval absorption & flutter (aligned identically with evaluateVoacapPath)
+  const auroraLatThreshold = conditions.kIndex >= 7 ? 51 : conditions.kIndex >= 6 ? 55 : 58;
+  const polarStorm = absLat >= auroraLatThreshold && (conditions.auroraActive || conditions.kIndex >= 6);
+  if (polarStorm) {
     return { rating: 'Aurora', mufMhz, isDaylight, solarZenithCos };
   }
 
-  // High bands above local MUF
-  if (band.centerMhz > mufMhz * 1.14) {
-    if (conditions.sporadicE && absLat >= 20 && absLat <= 55 && band.centerMhz >= 18) {
-      return { rating: 'Fair', mufMhz, isDaylight, solarZenithCos };
+  // Chapman D-layer LUF absorption for standard 100W 1-hop regional geometry
+  const sunlitFactor = solarZenithCos > 0.04 ? Math.pow(solarZenithCos, 0.58) : 0;
+  const lufMhz =
+    1.5 +
+    sunlitFactor * (4.1 + Math.max(0, conditions.sfi - 70) * 0.018) * 1.18 +
+    conditions.kIndex * 0.42 -
+    0.8;
+
+  let rel = 88;
+  if (band.centerMhz > hpfMhz) {
+    if (conditions.sporadicE && absLat <= 62 && band.centerMhz >= 14) {
+      rel = Math.max(46, Math.round(78 - conditions.kIndex * 4.5));
+    } else {
+      const overRatio = (band.centerMhz - mufMhz) / Math.max(2, mufMhz);
+      rel = Math.max(2, Math.round(24 - overRatio * 88 - conditions.kIndex * 4));
     }
-    return { rating: 'Poor', mufMhz, isDaylight, solarZenithCos };
+  } else if (band.centerMhz > fotMhz) {
+    const frac = (band.centerMhz - fotMhz) / Math.max(0.5, hpfMhz - fotMhz);
+    rel = Math.round(88 - frac * 52 - conditions.kIndex * 4);
   }
 
-  // Low-band daytime D-layer absorption
-  if (band.centerMhz <= 5.5 && solarZenithCos > 0.15) {
-    return { rating: 'Poor', mufMhz, isDaylight, solarZenithCos };
-  }
-  if (band.centerMhz <= 7.5 && solarZenithCos > 0.25 && conditions.sfi > 125) {
-    return { rating: 'Fair', mufMhz, isDaylight, solarZenithCos };
+  const dLayerBlocked = band.centerMhz < lufMhz;
+  if (dLayerBlocked) {
+    rel = Math.max(2, Math.round(rel - (lufMhz - band.centerMhz) * 48));
   }
 
-  // Greyline twilight boost
-  if (conditions.greylineBoost && isGreyline && conditions.kIndex <= 4 && band.centerMhz <= mufMhz * 1.08) {
-    return { rating: 'Excellent', mufMhz, isDaylight, solarZenithCos };
+  if (
+    conditions.greylineBoost &&
+    isGreyline &&
+    solarZenithCos < 0.32 &&
+    !dLayerBlocked &&
+    conditions.kIndex <= 4 &&
+    band.centerMhz <= hpfMhz
+  ) {
+    rel = Math.min(99, rel + 12);
   }
 
-  if (band.centerMhz <= mufMhz * 0.88 && conditions.kIndex <= 2 && conditions.sfi >= 130) {
-    return { rating: 'Excellent', mufMhz, isDaylight, solarZenithCos };
+  if (conditions.kIndex >= 5) {
+    rel = Math.max(5, rel - (conditions.kIndex - 4) * 14);
   }
-  if (band.centerMhz <= mufMhz && conditions.kIndex <= 4) {
-    return { rating: 'Good', mufMhz, isDaylight, solarZenithCos };
-  }
-  return { rating: 'Fair', mufMhz, isDaylight, solarZenithCos };
+
+  const rating: PropagationRating =
+    rel >= 80 ? 'Excellent' : rel >= 55 ? 'Good' : rel >= 25 ? 'Fair' : 'Poor';
+  return { rating, mufMhz, isDaylight, solarZenithCos };
 }
 
 export interface WorldPropagationRegionSpec {
@@ -1229,6 +1861,7 @@ export interface WorldRegionPropagationSummary extends WorldPropagationRegionSpe
 export function evaluateAllWorldRegions(
   conditions: PropagationConditions
 ): WorldRegionPropagationSummary[] {
+  const liveDr2w = isLiveDr2wActive(conditions);
   return WORLD_PROPAGATION_REGIONS.map((region) => {
     const sample20m = evaluateGlobalPropagationCell(region.lat, region.lon, '20m', conditions);
     const solarPhase: 'Day' | 'Greyline' | 'Night' =
@@ -1240,7 +1873,13 @@ export function evaluateAllWorldRegions(
 
     const bands = {} as Record<BandId, PropagationRating>;
     for (const band of BANDS) {
-      bands[band.id] = evaluateGlobalPropagationCell(region.lat, region.lon, band.id, conditions).rating;
+      if (liveDr2w) {
+        const snrDb = sampleDr2wGridSnrDb(conditions.dr2wDataset?.bands[band.id], region.lat, region.lon);
+        bands[band.id] =
+          snrDb >= 40 ? 'Excellent' : snrDb >= 28 ? 'Good' : snrDb >= 14 ? 'Fair' : 'Poor';
+      } else {
+        bands[band.id] = evaluateGlobalPropagationCell(region.lat, region.lon, band.id, conditions).rating;
+      }
     }
 
     return {
@@ -1261,13 +1900,14 @@ export function computePropagationPathLossDb(
 ): { pathLossDb: number; auroraFlutter: number } {
   const band = getBandSpec(bandId);
   const safeDist = Math.max(25, distanceKm);
-  const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3200)));
+  const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3800)));
 
   // Evaluate along true spherical great-circle control points (fixes antimeridian / trans-Pacific wrap)
   let bottleneckMuf = 99;
   let sumSunlitCos = 0;
   let maxAbsLat = Math.max(Math.abs(txQth.lat), Math.abs(rxQth.lat));
   let crossesTerminator = false;
+  const solarDeclDeg = getSolarDeclinationDeg(conditions.timestampMs);
 
   const ssn = typeof conditions.ssn === 'number' && Number.isFinite(conditions.ssn)
     ? conditions.ssn
@@ -1281,7 +1921,16 @@ export function computePropagationPathLossDb(
     if (solarCos > 0) sumSunlitCos += solarCos;
     if (Math.abs(solarCos) <= 0.24) crossesTerminator = true;
 
-    const hopMuf = computeVoacapControlPointMuf(absLat, solarCos, safeDist / hops, conditions.sfi, ssn, conditions.kIndex);
+    const hopMuf = computeVoacapControlPointMuf(
+      absLat,
+      solarCos,
+      safeDist / hops,
+      conditions.sfi,
+      ssn,
+      conditions.kIndex,
+      pt.lat,
+      solarDeclDeg
+    );
     bottleneckMuf = Math.min(bottleneckMuf, hopMuf);
   }
 
@@ -1294,20 +1943,33 @@ export function computePropagationPathLossDb(
   const groundReflectionLossDb = (hops - 1) * 2.1;
   let loss = fspl * 0.72 + groundReflectionLossDb;
 
-  // Above-MUF ionospheric penetration / scatter loss
+  // Above-MUF ionospheric penetration / scatter loss (1Es E-layer reflection bypasses F2 MUF)
+  const isSporadicEPath =
+    conditions.sporadicE &&
+    safeDist >= 450 &&
+    safeDist <= 2600 &&
+    band.centerMhz >= 14 &&
+    maxAbsLat <= 62;
   if (band.centerMhz > bottleneckMuf) {
-    const excessMhz = band.centerMhz - bottleneckMuf;
-    const esRelief = conditions.sporadicE && safeDist >= 450 && safeDist <= 2600 && band.centerMhz >= 14 ? 18 : 0;
-    loss += Math.max(0, excessMhz * 5.8 - esRelief);
+    if (isSporadicEPath) {
+      const distOffPeak = Math.abs(safeDist - 1450) / 1050;
+      loss += 4.5 + distOffPeak * 9.0;
+    } else {
+      const excessMhz = band.centerMhz - bottleneckMuf;
+      loss += Math.max(0, excessMhz * 5.8);
+    }
   }
 
-  // Non-deviative D-layer absorption proportional to cos(chi)^0.75 / (f + f_H)^2 across sunlit hops
+  // Non-deviative D-layer absorption proportional to cos(chi)^0.55 / (f + f_H)^2 across sunlit skywave hops
+  // (also includes local endpoint sunlit D-layer entry/exit overhead when tx or rx is past greyline daylight)
   const meanSunlit = sumSunlitCos / hops;
-  if (meanSunlit > 0.05 && band.centerMhz < 14.5) {
+  const endpointSunlit = Math.max(0, txSolarCos - 0.06, rxSolarCos - 0.06);
+  const pathSunlit = Math.max(meanSunlit, endpointSunlit * 0.45);
+  if (pathSunlit > 0.05 && band.centerMhz < 14.5 && safeDist > 220) {
     const gyroMhz = 1.4;
-    const dLayerCoeff = (1 + 0.0037 * ssn) * Math.pow(meanSunlit, 0.75) * hops;
-    const freqFactor = 1 / Math.pow((band.centerMhz + gyroMhz) / 5.2, 1.85);
-    const absorptionDb = Math.min(48, dLayerCoeff * freqFactor * 7.8);
+    const dLayerCoeff = (1 + 0.0037 * ssn) * Math.pow(pathSunlit, 0.55) * hops;
+    const freqFactor = 1 / Math.pow((band.centerMhz + gyroMhz) / 5.5, 2.0);
+    const absorptionDb = Math.min(72, dLayerCoeff * freqFactor * 16.0);
     loss += absorptionDb;
   }
 
@@ -1315,8 +1977,9 @@ export function computePropagationPathLossDb(
   const stormPenalty = conditions.kIndex * (maxAbsLat > 52 ? 3.4 : 1.7);
   loss += stormPenalty;
 
-  // Greyline dawn/dusk ducting relief
-  const greylineBonus = conditions.greylineBoost && (crossesTerminator || safeDist > 2500) && conditions.kIndex <= 4 ? -6.5 : 0;
+  // Greyline dawn/dusk ducting relief only when path genuinely crosses twilight (not midday D-layer sun)
+  const greylineBonus =
+    conditions.greylineBoost && crossesTerminator && meanSunlit < 0.42 && conditions.kIndex <= 4 ? -6.5 : 0;
   loss += greylineBonus;
 
   const auroraFlutter = conditions.auroraActive
@@ -1443,6 +2106,88 @@ export function computeTxSMeterReading(params: {
 }
 
 /**
+ * Models realistic live RX RF/S-meter deflection on receive, including:
+ * - Dynamic SSB voice envelope modulation driven by live incoming/AI voice audio RMS
+ *   (with natural syllabic cadence fallback while audio is muted or buffering),
+ * - Ionospheric QSB fading & aurora flutter scaled by VOACAP path reliability,
+ * - Smooth passband IF skirt rolloff when tuning slightly off-center of an active signal,
+ * - Front-end RF Gain attenuation and gentle band QRN noise-floor ripple when idle/closed.
+ */
+export function computeRxSMeterReading(params: {
+  noiseFloorDbm: number;
+  signalDbm: number | null;
+  hasSignal: boolean;
+  isVoiceSignal?: boolean;
+  voiceEnvelope?: number | null; // 0..1 instantaneous pre-AGC speech level
+  freqOffsetHz?: number;
+  filterWidthKhz?: number;
+  reliabilityPct?: number;
+  auroraFlutter?: number;
+  rfGainPct?: number;
+  timeSec: number;
+  sMeterDbPerStep?: number;
+}): { dbm: number; text: string; normalized: number } {
+  const t = params.timeSec;
+  const rfGainPct = Math.max(0, Math.min(100, params.rfGainPct ?? 52));
+  const rfMuteAttenDb = rfGainPct < 15 ? ((15 - rfGainPct) / 15) * 20 : 0;
+  const baseNoiseDbm = params.noiseFloorDbm - rfMuteAttenDb * 0.5;
+
+  if (!params.hasSignal || params.signalDbm === null || !Number.isFinite(params.signalDbm)) {
+    const qrnRipple = 0.85 * Math.sin(t * 3.1) + 0.45 * Math.cos(t * 7.7);
+    const dbm = Number((baseNoiseDbm + qrnRipple).toFixed(1));
+    return {
+      dbm,
+      text: dbmToSMeterText(dbm, params.sMeterDbPerStep),
+      normalized: dbmToNormalizedMeter(dbm, params.sMeterDbPerStep),
+    };
+  }
+
+  // Smooth passband IF skirt rolloff when tuning slightly off-center of the signal
+  const halfBwHz = Math.max(450, ((params.filterWidthKhz ?? 2.4) * 1000) / 2);
+  const absOffHz = Math.abs(params.freqOffsetHz ?? 0);
+  const flatTopHz = Math.min(320, halfBwHz * 0.35);
+  const skirtSpanHz = Math.max(250, halfBwHz + 400 - flatTopHz);
+  const skirtFrac = absOffHz <= flatTopHz ? 0 : Math.min(1, (absOffHz - flatTopHz) / skirtSpanHz);
+  const skirtLossDb = skirtFrac * skirtFrac * 16;
+
+  // Ionospheric QSB slow fading & aurora flutter scaled by VOACAP reliability
+  const relNorm = Math.max(0, Math.min(1, (params.reliabilityPct ?? 80) / 100));
+  const flutter = Math.max(0, Math.min(1, params.auroraFlutter ?? 0));
+  const qsbDb =
+    ((1 - relNorm) * 4.2 + 1.1) * Math.sin(t * 0.65) +
+    flutter * 4.0 * Math.sin(t * 11.4);
+
+  const peakSignalDbm = params.signalDbm - skirtLossDb - rfMuteAttenDb + qsbDb;
+  const excessDb = Math.max(0, peakSignalDbm - baseNoiseDbm);
+
+  let modScale = 0.94 + 0.06 * Math.sin(t * 6.3);
+  if (params.isVoiceSignal) {
+    if (typeof params.voiceEnvelope === 'number' && Number.isFinite(params.voiceEnvelope)) {
+      const env = Math.max(0, Math.min(1, params.voiceEnvelope));
+      // True SSB suppressed-carrier dynamics: speech peaks reach full calibrated S-unit, pauses dip cleanly
+      modScale = 0.2 + 0.8 * Math.pow(env, 0.72);
+    } else {
+      // Natural syllabic SSB voice & breath-pause cadence when audio is muted or buffering
+      const phraseGate = 0.5 + 0.5 * Math.sin(t * 2.1);
+      const syllable =
+        0.42 +
+        0.34 * Math.abs(Math.sin(t * 5.6)) +
+        0.16 * Math.sin(t * 12.7) +
+        0.08 * Math.cos(t * 19.3);
+      modScale = Math.max(0.22, Math.min(1.0, (0.32 + 0.68 * phraseGate) * syllable));
+    }
+  }
+
+  const qrnMicro = 0.45 * Math.sin(t * 4.3);
+  const dbm = Number((baseNoiseDbm + excessDb * modScale + qrnMicro).toFixed(1));
+  return {
+    dbm,
+    text: dbmToSMeterText(dbm, params.sMeterDbPerStep),
+    normalized: dbmToNormalizedMeter(dbm, params.sMeterDbPerStep),
+  };
+}
+
+/**
  * Simulates D'Arsonval analog meter mechanical ballistics:
  * crisp upward attack (~45 ms time constant) and smooth damped decay (~160 ms).
  */
@@ -1489,12 +2234,14 @@ function computeVoacapControlPointMuf(
   hopDistKm: number,
   sfi: number,
   ssn: number,
-  kIndex: number
+  kIndex: number,
+  latDeg?: number,
+  solarDeclDeg?: number
 ): number {
-  const foF2 = computeVoacapFoF2(absLatDeg, solarCos, sfi, ssn, kIndex);
-  // VOACAP M(d)F2 obliquity factor rises from ~1.05 (overhead NVIS) to ~3.25 at 3200 km F2 grazing hop
-  const clampedHop = Math.max(80, Math.min(3600, hopDistKm));
-  const obliquity = 1.05 + 2.2 * Math.pow(clampedHop / 3200, 0.62);
+  const foF2 = computeVoacapFoF2(absLatDeg, solarCos, sfi, ssn, kIndex, latDeg, solarDeclDeg);
+  // VOACAP M(d)F2 obliquity factor rises from ~1.05 (overhead NVIS) to ~3.43 at 3000 km and ~3.72 grazing 1F2 hop
+  const clampedHop = Math.max(80, Math.min(3900, hopDistKm));
+  const obliquity = Math.min(3.72, 1.05 + 2.55 * Math.pow(clampedHop / 3400, 0.55));
   return Math.max(4.2, foF2 * obliquity);
 }
 
@@ -1503,17 +2250,49 @@ function computeVoacapFoF2(
   solarCos: number,
   sfi: number,
   ssn: number,
-  kIndex: number
+  kIndex: number,
+  latDeg?: number,
+  solarDeclDeg?: number
 ): number {
   // Effective solar ionization blends live F10.7 SFI and VOACAP SSN (R12)
   const effectiveSfi = Math.max(65, sfi * 0.65 + (63.7 + ssn * 0.728) * 0.35);
-  const baseFoF2 = 3.05 + (effectiveSfi - 65) * 0.044;
-  // Diurnal F2 response: peaks in sunlit afternoon, sustains post-sunset ionization
-  const illumFactor = 0.76 + Math.max(-0.24, Math.min(0.46, solarCos * 0.48));
-  // Appleton equatorial ionization anomaly peaks near +/- 15..25 deg magnetic latitude
-  const appletonBonus = absLatDeg <= 30 ? 1.12 - Math.abs(absLatDeg - 18) * 0.004 : Math.max(0.64, 1.06 - (absLatDeg - 30) * 0.0058);
-  const stormDepression = Math.max(0.42, 1 - kIndex * 0.058);
-  return Math.max(1.8, baseFoF2 * illumFactor * appletonBonus * stormDepression);
+  const baseFoF2 = 3.05 + (effectiveSfi - 65) * 0.046 + Math.max(0, effectiveSfi - 150) * 0.018;
+  // Diurnal F2 response: strong sunlit ionization buildup with realistic twilight taper
+  const illumFactor =
+    solarCos >= 0.25
+      ? 0.86 + Math.min(0.5, Math.pow((solarCos - 0.25) / 0.75, 0.78) * 0.5)
+      : 0.76 + Math.max(-0.24, (solarCos - 0.2) * 0.35);
+  // Appleton equatorial ionization anomaly peaks near +/- 15..25 deg magnetic latitude during sunlit hours
+  const sunlitWeight = Math.max(0, Math.min(1, (solarCos - 0.22) / 0.35));
+  const latPeak =
+    absLatDeg <= 30 ? 1.12 - Math.abs(absLatDeg - 18) * 0.004 : Math.max(0.64, 1.08 - (absLatDeg - 30) * 0.0062);
+  const sunlitBoost = absLatDeg <= 42 ? (1 - Math.max(0, absLatDeg - 26) / 18) * 0.14 * sunlitWeight : 0;
+  const appletonBonus = latPeak + sunlitBoost;
+  // ITU-R P.533 F2 winter anomaly: mid-latitude winter daytime [O]/[N2] ratio boosts sunlit F2 MUF (prime 10m DX season)
+  let winterAnomaly = 1;
+  if (
+    typeof latDeg === 'number' &&
+    typeof solarDeclDeg === 'number' &&
+    solarCos > 0.18 &&
+    latDeg * solarDeclDeg < 0 &&
+    absLatDeg >= 20 &&
+    absLatDeg <= 62
+  ) {
+    const seasonDepth = Math.min(1, Math.abs(solarDeclDeg) / 23.44);
+    const latBell = Math.max(0, 1 - Math.abs(absLatDeg - 38) / 24);
+    const sunlitStrength = Math.min(1, (solarCos - 0.15) / 0.22);
+    winterAnomaly = 1 + 0.18 * seasonDepth * latBell * sunlitStrength;
+  }
+  // Geomagnetic depression: mild at K0-K2, accelerating storm depletion for K >= 3
+  const stormDepression =
+    kIndex <= 1 ? 0.96 : kIndex === 2 ? 0.9 : Math.max(0.42, 0.9 - (kIndex - 2) * 0.075);
+  // Plasmaspheric nighttime flux sustains quiet mid-latitude F2 floor (keeping 40m/80m open at night while 20m closes),
+  // but drops sharply during geomagnetic storms (K >= 5)
+  const quietNightFloor =
+    solarCos < 0
+      ? (3.15 - Math.max(0, absLatDeg - 35) * 0.012) * Math.max(0.42, 1 - kIndex * 0.095)
+      : 1.8;
+  return Math.max(1.8, quietNightFloor, baseFoF2 * illumFactor * appletonBonus * winterAnomaly * stormDepression);
 }
 
 function computeVoacapTakeoffAngleDeg(hopDistKm: number, layerHeightKm = 300): number {
@@ -1571,6 +2350,7 @@ export function evaluateVoacapPath(params: {
   powerW?: number;
   txAntennaGainDb?: number;
   rxAntennaGainDb?: number;
+  rxAntennaNoiseRejectionDb?: number;
   conditions: PropagationConditions;
 }): VoacapPathEvaluation {
   const { bandId, txQth, rxQth, conditions } = params;
@@ -1580,14 +2360,15 @@ export function evaluateVoacapPath(params: {
   const powerW = Math.max(0.5, params.powerW ?? 100);
   const txGainDb = params.txAntennaGainDb ?? 4;
   const rxGainDb = params.rxAntennaGainDb ?? 4;
+  const rxNoiseRejDb = params.rxAntennaNoiseRejectionDb ?? 0;
   const ssn =
     typeof conditions.ssn === 'number' && Number.isFinite(conditions.ssn)
       ? Math.round(conditions.ssn)
       : ssnFromSfi(conditions.sfi);
 
-  const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3200)));
+  const hops = Math.max(1, Math.min(5, Math.ceil(safeDist / 3800)));
   const hopDistKm = safeDist / hops;
-  const takeoffAngleDeg = distanceKm <= 160 ? 0 : computeVoacapTakeoffAngleDeg(hopDistKm);
+  let takeoffAngleDeg = distanceKm <= 160 ? 0 : computeVoacapTakeoffAngleDeg(hopDistKm);
   const controlPoints: Array<{ lat: number; lon: number }> = [];
   for (let h = 0; h < hops; h++) {
     controlPoints.push(interpolateGreatCirclePoint(txQth, rxQth, (h + 0.5) / hops));
@@ -1596,18 +2377,30 @@ export function evaluateVoacapPath(params: {
   let bottleneckMuf = 99;
   let bottleneckFoF2 = 99;
   let maxSolarDayCos = -1;
+  let sumSunlitCos = 0;
   let maxAbsLat = Math.max(Math.abs(txQth.lat), Math.abs(rxQth.lat));
   let greylineHits = 0;
+  const solarDeclDeg = getSolarDeclinationDeg(conditions.timestampMs);
 
   for (const pt of controlPoints) {
     const solarCos = computeSolarZenithCos(pt.lat, pt.lon, conditions.utcHour, conditions.timestampMs);
     maxSolarDayCos = Math.max(maxSolarDayCos, solarCos);
+    if (solarCos > 0) sumSunlitCos += solarCos;
     const absLat = Math.abs(pt.lat);
     maxAbsLat = Math.max(maxAbsLat, absLat);
     if (Math.abs(solarCos) <= 0.24) greylineHits += 1;
 
-    const hopFoF2 = computeVoacapFoF2(absLat, solarCos, conditions.sfi, ssn, conditions.kIndex);
-    const hopMuf = computeVoacapControlPointMuf(absLat, solarCos, hopDistKm, conditions.sfi, ssn, conditions.kIndex);
+    const hopFoF2 = computeVoacapFoF2(absLat, solarCos, conditions.sfi, ssn, conditions.kIndex, pt.lat, solarDeclDeg);
+    const hopMuf = computeVoacapControlPointMuf(
+      absLat,
+      solarCos,
+      hopDistKm,
+      conditions.sfi,
+      ssn,
+      conditions.kIndex,
+      pt.lat,
+      solarDeclDeg
+    );
     bottleneckFoF2 = Math.min(bottleneckFoF2, hopFoF2);
     bottleneckMuf = Math.min(bottleneckMuf, hopMuf);
   }
@@ -1621,15 +2414,19 @@ export function evaluateVoacapPath(params: {
   const fotMhz = Number((mufMhz * 0.85).toFixed(1));
   const hpfMhz = Number((mufMhz * 1.15).toFixed(1));
 
-  // LUF scales with sunlit D-layer absorption, distance, K-index, and station ERP
+  // LUF scales with sunlit Chapman D-layer absorption (cos(chi)^0.55) across skywave hops, endpoint daylight, distance, K-index, and ERP
+  const meanSunlit = sumSunlitCos / hops;
+  const endpointSunlit = Math.max(0, txSolarCos - 0.06, rxSolarCos - 0.06);
+  const rawSunlit = Math.max(meanSunlit * 0.65 + Math.max(0, maxSolarDayCos) * 0.35, endpointSunlit * 0.65);
+  const sunlitHopsFactor = rawSunlit > 0.04 ? Math.pow(rawSunlit, 0.58) : 0;
   const erpRelief = Math.max(
-    -1.2,
-    Math.min(3.2, (10 * Math.log10(powerW / 15) + (txGainDb + rxGainDb - 8) * 0.35) * 0.18)
+    -0.8,
+    Math.min(1.5, (10 * Math.log10(powerW / 15) + (txGainDb + rxGainDb - 8) * 0.3) * 0.1)
   );
-  const sunlitFactor = Math.max(0, maxSolarDayCos);
+  const skywaveDistFactor = safeDist <= 300 ? 0.32 : 0.72 + Math.min(1.65, safeDist / 4500);
   const lufBase =
     1.5 +
-    sunlitFactor * (2.6 + (conditions.sfi - 70) * 0.015) * (0.65 + Math.min(1.6, safeDist / 7500)) +
+    sunlitHopsFactor * (4.1 + Math.max(0, conditions.sfi - 70) * 0.018) * skywaveDistFactor +
     conditions.kIndex * 0.42 -
     erpRelief;
   const lufMhz = Number(Math.max(1.4, Math.min(18.0, lufBase)).toFixed(1));
@@ -1642,9 +2439,14 @@ export function evaluateVoacapPath(params: {
     conditions
   );
 
-  // Predicted VOACAP 2.7 kHz SSB channel SNR estimate
+  // Predicted VOACAP 2.7 kHz SSB channel SNR estimate (incorporating antenna RX noise floor rejection)
   const txPowerDbm = 10 * Math.log10(powerW * 1000);
-  const bandNoiseDbm = -124 + Math.max(0, (14 - band.centerMhz) * 1.15) + conditions.kIndex * 1.3 + (conditions.auroraActive ? 4 : 0);
+  const bandNoiseDbm =
+    -124 +
+    Math.max(0, (14 - band.centerMhz) * 1.15) +
+    conditions.kIndex * 1.3 +
+    (conditions.auroraActive ? 4 : 0) -
+    rxNoiseRejDb * 0.5;
   const predictedRxDbm = txPowerDbm + txGainDb + rxGainDb - pathLossDb;
   const snrDb = Number((predictedRxDbm - bandNoiseDbm).toFixed(1));
 
@@ -1670,13 +2472,15 @@ export function evaluateVoacapPath(params: {
     };
   }
 
-  const polarStorm = maxAbsLat >= 58 && (conditions.auroraActive || conditions.kIndex >= 6);
+  // Auroral oval expands equatorward during severe geomagnetic storms (G3/G4 K >= 7)
+  const auroraLatThreshold = conditions.kIndex >= 7 ? 51 : conditions.kIndex >= 6 ? 55 : 58;
+  const polarStorm = maxAbsLat >= auroraLatThreshold && (conditions.auroraActive || conditions.kIndex >= 6);
   const esOpen =
     conditions.sporadicE &&
     distanceKm >= 450 &&
     distanceKm <= 2600 &&
     band.centerMhz >= 14 &&
-    maxAbsLat <= 60;
+    maxAbsLat <= 62;
 
   let rel = 88;
   let modeLabel = `${hops}F2`;
@@ -1684,7 +2488,9 @@ export function evaluateVoacapPath(params: {
 
   if (band.centerMhz > hpfMhz) {
     if (esOpen) {
-      rel = Math.max(42, 74 - (band.centerMhz - mufMhz) * 3.5 - conditions.kIndex * 4);
+      const distOffPeak = Math.abs(distanceKm - 1450) / 1050;
+      rel = Math.max(46, Math.min(86, Math.round(80 - distOffPeak * 22 - conditions.kIndex * 4.5)));
+      takeoffAngleDeg = computeVoacapTakeoffAngleDeg(safeDist, 110);
       modeLabel = '1Es';
       reason = `Sporadic-E Skip (${Math.round(rel)}% REL)`;
     } else {
@@ -1700,21 +2506,32 @@ export function evaluateVoacapPath(params: {
     reason = `VOACAP MUF Transition (${Math.round(rel)}% REL)`;
   }
 
-  if (band.centerMhz < lufMhz) {
+  const dLayerBlocked = band.centerMhz < lufMhz;
+  if (dLayerBlocked) {
     const deficit = lufMhz - band.centerMhz;
-    rel = Math.max(3, Math.round(rel - deficit * 26));
+    rel = Math.max(2, Math.round(rel - deficit * 48));
     modeLabel = 'D-Layer Abs';
-    reason = `Closed: D-Layer LUF ${lufMhz} MHz`;
+    reason =
+      rel < 18
+        ? `Closed: D-Layer LUF ${lufMhz} MHz`
+        : `D-Layer Atten (${Math.round(rel)}% REL · LUF ${lufMhz} MHz)`;
   }
 
   // Slight ERP/SNR adjustment so 100W / 500W PA improves marginal paths realistically
-  if (snrDb > 22 && rel >= 25 && rel < 96) {
+  if (!dLayerBlocked && snrDb > 22 && rel >= 25 && rel < 96) {
     rel = Math.min(97, rel + Math.min(6, Math.round((snrDb - 22) * 0.25)));
   } else if (snrDb < -8) {
     rel = Math.max(2, rel - Math.min(18, Math.round((-8 - snrDb) * 0.7)));
   }
 
-  if (conditions.greylineBoost && greylineHits > 0 && conditions.kIndex <= 4 && band.centerMhz <= hpfMhz) {
+  if (
+    conditions.greylineBoost &&
+    greylineHits > 0 &&
+    meanSunlit < 0.32 &&
+    !dLayerBlocked &&
+    conditions.kIndex <= 4 &&
+    band.centerMhz <= hpfMhz
+  ) {
     rel = Math.min(99, rel + 12);
     if (rel >= 45) reason = `Greyline Duct (${Math.round(rel)}% REL)`;
   }
@@ -1729,6 +2546,11 @@ export function evaluateVoacapPath(params: {
 
   rel = Math.max(1, Math.min(99, Math.round(rel)));
   const circuitOpen = rel >= 18;
+  if (dLayerBlocked && circuitOpen) {
+    reason = `D-Layer Atten (${rel}% REL · LUF ${lufMhz} MHz)`;
+  } else if (dLayerBlocked && !circuitOpen && !polarStorm) {
+    reason = `Closed: D-Layer LUF ${lufMhz} MHz`;
+  }
 
   const rating: PropagationRating =
     polarStorm && rel < 30
@@ -1799,8 +2621,181 @@ export function evaluateVoacap24HourForecast(params: {
 }
 
 /**
+ * Couples an active antenna's effective link performance (directional gain + takeoff bonus -
+ * SWR mismatch loss + RX noise floor rejection) directly into VOACAP/DR2W circuit reliability,
+ * open state, and rating. Shared identically by both DR2W propagation maps, top-right band
+ * selectors, remote station evaluations, and all 3 AI voice frequencies.
+ */
+export function applyAntennaPropagationCoupling(params: {
+  baseReliabilityPct: number;
+  baseRating: PropagationRating;
+  baseCircuitOpen: boolean;
+  antennaGainDb: number;
+  noiseRejectionDb?: number;
+}): {
+  reliabilityPct: number;
+  rating: PropagationRating;
+  circuitOpen: boolean;
+} {
+  const { baseReliabilityPct, baseRating, baseCircuitOpen, antennaGainDb, noiseRejectionDb = 0 } = params;
+  if (!baseCircuitOpen || baseRating === 'Aurora') {
+    return {
+      reliabilityPct: baseReliabilityPct,
+      rating: baseRating,
+      circuitOpen: baseCircuitOpen,
+    };
+  }
+  const effectiveLinkDb = antennaGainDb + noiseRejectionDb * 0.45;
+  const deltaGainDb = effectiveLinkDb - 3.0;
+  const antennaRelShift =
+    deltaGainDb >= 0
+      ? Math.min(8, Math.round(deltaGainDb * 0.9))
+      : Math.max(-36, Math.round(deltaGainDb * 2.1));
+  const reliabilityPct = Math.max(4, Math.min(99, baseReliabilityPct + antennaRelShift));
+  const circuitOpen = reliabilityPct >= 18;
+  const rating: PropagationRating =
+    reliabilityPct >= 80
+      ? 'Excellent'
+      : reliabilityPct >= 55
+      ? 'Good'
+      : reliabilityPct >= 25
+      ? 'Fair'
+      : 'Poor';
+  return { reliabilityPct, rating, circuitOpen };
+}
+
+function ratingFromDr2wSnrDb(dr2wSnrDb: number): PropagationRating {
+  if (dr2wSnrDb >= 40) return 'Excellent';
+  if (dr2wSnrDb >= 28) return 'Good';
+  if (dr2wSnrDb >= 14) return 'Fair';
+  return 'Poor';
+}
+
+function evaluateLiveDr2wMetrics(params: {
+  bandId: BandId;
+  baseDr2wDb: number;
+  powerW: number;
+  txAntennaGainDb?: number;
+  rxAntennaGainDb?: number;
+  rxNoiseRejectionDb?: number;
+  baseMufMhz: number;
+  baseFotMhz: number;
+  baseHpfMhz: number;
+  baseLufMhz: number;
+  distanceKm: number;
+  basePathLossDb: number;
+  baseSnrDb: number;
+}): {
+  dr2wSnrDb: number;
+  reliabilityPct: number;
+  rating: PropagationRating;
+  circuitOpen: boolean;
+  mufMhz: number;
+  fotMhz: number;
+  hpfMhz: number;
+  lufMhz: number;
+  pathLossDb: number;
+  snrDb: number;
+  modeLabel: string;
+  reason: string;
+} {
+  const {
+    bandId,
+    baseDr2wDb,
+    powerW,
+    txAntennaGainDb,
+    rxAntennaGainDb,
+    rxNoiseRejectionDb = 0,
+    baseMufMhz,
+    baseFotMhz,
+    baseHpfMhz,
+    baseLufMhz,
+    distanceKm,
+    basePathLossDb,
+    baseSnrDb,
+  } = params;
+  const band = getBandSpec(bandId);
+  const hops = Math.max(1, Math.min(5, Math.ceil(Math.max(25, distanceKm) / 3800)));
+
+  // Strictly enforce closed cells reported by DR2W (0..2 dB dark blue): do not invent skywave openings
+  if (baseDr2wDb <= 2) {
+    const clampedClosed = Math.max(0, Math.min(2, Math.round(baseDr2wDb)));
+    const reliabilityPct = Math.max(1, Math.min(4, Math.round(clampedClosed * 2)));
+    return {
+      dr2wSnrDb: clampedClosed,
+      reliabilityPct,
+      rating: 'Poor',
+      circuitOpen: false,
+      mufMhz: baseMufMhz,
+      fotMhz: baseFotMhz,
+      hpfMhz: baseHpfMhz,
+      lufMhz: baseLufMhz,
+      pathLossDb: Number(Math.max(basePathLossDb, 165).toFixed(1)),
+      snrDb: Math.min(baseSnrDb, -18),
+      modeLabel: 'DR2W Closed',
+      reason: `Closed on DR2W (${band.label} ${clampedClosed} dB)`,
+    };
+  }
+
+  // Scale gently relative to DR2W reference station (100W into 3*lambda/2 monopole ~ 2.15 dBi)
+  const powerDeltaDb = 10 * Math.log10(Math.max(0.5, powerW) / 100);
+  const txGainContrib = typeof txAntennaGainDb === 'number' ? (txAntennaGainDb - 2.15) * 0.45 : 0;
+  const rxGainContrib = typeof rxAntennaGainDb === 'number' ? (rxAntennaGainDb - 2.15) * 0.45 : 0;
+  const antDeltaDb = txGainContrib + rxGainContrib + rxNoiseRejectionDb * 0.25;
+  const rawAdjusted = baseDr2wDb + powerDeltaDb * 0.55 + antDeltaDb;
+  // Keep sub-threshold weak DR2W paths (<7 dB) capped below opening threshold
+  const dr2wSnrDb = Math.round(
+    Math.max(0, Math.min(55, baseDr2wDb < 7 ? Math.min(9, rawAdjusted) : rawAdjusted))
+  );
+  const reliabilityPct = Math.round(Math.max(1, Math.min(99, (dr2wSnrDb / 50) * 100)));
+  const rating = ratingFromDr2wSnrDb(dr2wSnrDb);
+  const circuitOpen = dr2wSnrDb >= 10;
+
+  // Coherent MUF/LUF display aligned with live DR2W path openness
+  const mufMhz = circuitOpen
+    ? Number(Math.max(baseMufMhz, band.centerMhz * (dr2wSnrDb >= 35 ? 1.18 : 1.08)).toFixed(1))
+    : baseMufMhz;
+  const fotMhz = Number((mufMhz * 0.85).toFixed(1));
+  const hpfMhz = Number((mufMhz * 1.15).toFixed(1));
+  const lufMhz = circuitOpen
+    ? Number(Math.min(baseLufMhz, Math.max(1.4, band.centerMhz * 0.82)).toFixed(1))
+    : baseLufMhz;
+
+  // Clean FSPL + ground reflection + DR2W link scaling (avoids synthetic MUF/D-layer penalties contradicting DR2W)
+  const safeDist = Math.max(25, distanceKm);
+  const fspl = 32.45 + 20 * Math.log10(band.centerMhz) + 20 * Math.log10(safeDist);
+  const dr2wLinkLoss = fspl * 0.72 + (hops - 1) * 2.1 + (35 - dr2wSnrDb) * 0.45;
+  const pathLossDb = Number(Math.max(64, Math.min(185, circuitOpen ? dr2wLinkLoss : Math.max(basePathLossDb, dr2wLinkLoss + 24))).toFixed(1));
+
+  const modeLabel = circuitOpen
+    ? distanceKm <= 420 && band.centerMhz <= 10.5
+      ? 'DR2W NVIS'
+      : `DR2W ${hops}F2`
+    : 'DR2W Closed';
+  const reason = circuitOpen
+    ? `DR2W Live +${dr2wSnrDb} dB (${reliabilityPct}% REL · ${modeLabel})`
+    : `Closed on DR2W (${band.label} +${dr2wSnrDb} dB)`;
+
+  return {
+    dr2wSnrDb,
+    reliabilityPct,
+    rating,
+    circuitOpen,
+    mufMhz,
+    fotMhz,
+    hpfMhz,
+    lufMhz,
+    pathLossDb,
+    snrDb: baseSnrDb,
+    modeLabel,
+    reason,
+  };
+}
+
+/**
  * Evaluates VOACAP area propagation from the operator's own QTH location (`originQth`)
  * to any coordinate `(targetLat, targetLon)` across the world map, updated hourly.
+ * Strictly samples live DR2W grids when `conditions.dr2wDataset` is active.
  */
 export function evaluateVoacapCoverageFromQth(
   originQth: QthLocation,
@@ -1808,7 +2803,12 @@ export function evaluateVoacapCoverageFromQth(
   targetLon: number,
   bandId: BandId,
   conditions: PropagationConditions,
-  powerW = 100
+  powerW = 100,
+  antennaOptions?: {
+    antennaId: AntennaId;
+    rotorHeadingDeg: number;
+    swr?: number;
+  }
 ): {
   rating: PropagationRating;
   reliabilityPct: number;
@@ -1817,11 +2817,16 @@ export function evaluateVoacapCoverageFromQth(
   hpfMhz: number;
   lufMhz: number;
   snrDb: number;
+  dr2wSnrDb: number;
+  dr2wColor: string;
+  dr2wSUnit: string;
+  dr2wModeHint: string;
   takeoffAngleDeg: number;
   circuitOpen: boolean;
   modeLabel: string;
   isDaylight: boolean;
   solarZenithCos: number;
+  antennaGainDb?: number;
 } {
   const targetSolarCos = computeSolarZenithCos(
     targetLat,
@@ -1829,32 +2834,124 @@ export function evaluateVoacapCoverageFromQth(
     conditions.utcHour,
     conditions.timestampMs
   );
+  const targetQth: QthLocation = {
+    lat: targetLat,
+    lon: targetLon,
+    grid: maidenheadFromLatLon(targetLat, targetLon),
+  };
+
+  let txAntennaGainDb: number | undefined;
+  let rxAntennaNoiseRejectionDb: number | undefined;
+  const distanceKm = haversineDistanceKm(originQth, targetQth);
+  if (antennaOptions) {
+    const bearingDeg = calculateBearingDeg(originQth, targetQth);
+    const effectiveSwr =
+      typeof antennaOptions.swr === 'number' && Number.isFinite(antennaOptions.swr)
+        ? antennaOptions.swr
+        : computeSwr(antennaOptions.antennaId, bandId, 0, getBandSpec(bandId).defaultHz);
+    const swrLossDb = computeSwrRxLossDb(effectiveSwr);
+    const perf = getEffectiveAntennaBandPerformance(antennaOptions.antennaId, bandId);
+    rxAntennaNoiseRejectionDb = perf.noiseRejectionDb;
+    txAntennaGainDb =
+      computeAntennaGainDb(antennaOptions.antennaId, bearingDeg, antennaOptions.rotorHeadingDeg, bandId) +
+      computeAntennaTakeoffBonusDb(antennaOptions.antennaId, bandId, distanceKm) -
+      swrLossDb;
+  }
+
   const path = evaluateVoacapPath({
     bandId,
     txQth: originQth,
-    rxQth: { lat: targetLat, lon: targetLon, grid: maidenheadFromLatLon(targetLat, targetLon) },
+    rxQth: targetQth,
     powerW,
+    txAntennaGainDb,
+    rxAntennaNoiseRejectionDb,
     conditions,
   });
+
+  if (isLiveDr2wActive(conditions) && conditions.dr2wDataset) {
+    const baseDr2wDb = sampleDr2wGridSnrDb(conditions.dr2wDataset.bands[bandId], targetLat, targetLon);
+    const dr2wEval = evaluateLiveDr2wMetrics({
+      bandId,
+      baseDr2wDb,
+      powerW,
+      txAntennaGainDb,
+      rxNoiseRejectionDb: rxAntennaNoiseRejectionDb,
+      baseMufMhz: path.mufMhz,
+      baseFotMhz: path.fotMhz,
+      baseHpfMhz: path.hpfMhz,
+      baseLufMhz: path.lufMhz,
+      distanceKm,
+      basePathLossDb: path.pathLossDb,
+      baseSnrDb: path.snrDb,
+    });
+    return {
+      rating: dr2wEval.rating,
+      reliabilityPct: dr2wEval.reliabilityPct,
+      mufMhz: dr2wEval.mufMhz,
+      fotMhz: dr2wEval.fotMhz,
+      hpfMhz: dr2wEval.hpfMhz,
+      lufMhz: dr2wEval.lufMhz,
+      snrDb: dr2wEval.snrDb,
+      dr2wSnrDb: dr2wEval.dr2wSnrDb,
+      dr2wColor: dr2wSnrToHexColor(dr2wEval.dr2wSnrDb, false),
+      dr2wSUnit: dr2wSnrToSUnit(dr2wEval.dr2wSnrDb, false),
+      dr2wModeHint: dr2wSnrToModeHint(dr2wEval.dr2wSnrDb, false),
+      takeoffAngleDeg: path.takeoffAngleDeg,
+      circuitOpen: dr2wEval.circuitOpen,
+      modeLabel: dr2wEval.modeLabel,
+      isDaylight: targetSolarCos > 0.05,
+      solarZenithCos: targetSolarCos,
+      ...(typeof txAntennaGainDb === 'number' ? { antennaGainDb: Number(txAntennaGainDb.toFixed(1)) } : {}),
+    };
+  }
+
+  const coupled =
+    typeof txAntennaGainDb === 'number'
+      ? applyAntennaPropagationCoupling({
+          baseReliabilityPct: path.reliabilityPct,
+          baseRating: path.rating,
+          baseCircuitOpen: path.circuitOpen,
+          antennaGainDb: txAntennaGainDb,
+          noiseRejectionDb: rxAntennaNoiseRejectionDb,
+        })
+      : {
+          reliabilityPct: path.reliabilityPct,
+          rating: path.rating,
+          circuitOpen: path.circuitOpen,
+        };
+
+  const dr2wSnrDb = computeDr2wAreaSnrDb({
+    snrDb: path.snrDb,
+    reliabilityPct: coupled.reliabilityPct,
+    circuitOpen: coupled.circuitOpen,
+    rating: coupled.rating,
+  });
+  const isAurora = coupled.rating === 'Aurora';
+
   return {
-    rating: path.rating,
-    reliabilityPct: path.reliabilityPct,
+    rating: coupled.rating,
+    reliabilityPct: coupled.reliabilityPct,
     mufMhz: path.mufMhz,
     fotMhz: path.fotMhz,
     hpfMhz: path.hpfMhz,
     lufMhz: path.lufMhz,
     snrDb: path.snrDb,
+    dr2wSnrDb,
+    dr2wColor: dr2wSnrToHexColor(dr2wSnrDb, isAurora),
+    dr2wSUnit: dr2wSnrToSUnit(dr2wSnrDb, isAurora),
+    dr2wModeHint: dr2wSnrToModeHint(dr2wSnrDb, isAurora),
     takeoffAngleDeg: path.takeoffAngleDeg,
-    circuitOpen: path.circuitOpen,
+    circuitOpen: coupled.circuitOpen,
     modeLabel: path.modeLabel,
     isDaylight: targetSolarCos > 0.05,
     solarZenithCos: targetSolarCos,
+    ...(typeof txAntennaGainDb === 'number' ? { antennaGainDb: Number(txAntennaGainDb.toFixed(1)) } : {}),
   };
 }
 
 /**
  * Strict gate: users can only hear and talk to each other when tuned to the same frequency
- * (same band & within passband frequency tolerance) AND when VOACAP propagation allows the circuit.
+ * (same band & within passband frequency tolerance) AND when propagation allows the circuit.
  */
 export function isSameFrequencyAndPropagationOpen(params: {
   rxQth: QthLocation;
@@ -1874,13 +2971,54 @@ export function isSameFrequencyAndPropagationOpen(params: {
     params.maxFreqDeltaHz ??
     Math.min(1800, Math.max(450, ((params.rxFilterWidthKhz ?? 2.4) * 1000) / 2 + 400));
   const sameFreq = params.txBand === params.rxBand && freqDiffHz <= toleranceHz;
-  const voacap = evaluateVoacapPath({
+  const powerW = params.txPowerW ?? 15;
+  let voacap = evaluateVoacapPath({
     bandId: params.txBand,
     txQth: params.txQth,
     rxQth: params.rxQth,
-    powerW: params.txPowerW ?? 15,
+    powerW,
     conditions: params.conditions,
   });
+
+  if (isLiveDr2wActive(params.conditions) && params.conditions.dr2wDataset) {
+    const ds = params.conditions.dr2wDataset;
+    const distanceKm = haversineDistanceKm(params.rxQth, params.txQth);
+    if (distanceKm > 160) {
+      const areaSpec = getDr2wAreaSpec(ds.area);
+      const originPt = { lat: areaSpec.lat, lon: areaSpec.lon };
+      const lookupPt =
+        haversineDistanceKm(params.txQth, originPt) >= haversineDistanceKm(params.rxQth, originPt)
+          ? params.txQth
+          : params.rxQth;
+      const baseDr2wDb = sampleDr2wGridSnrDb(ds.bands[params.txBand], lookupPt.lat, lookupPt.lon);
+      const dr2wEval = evaluateLiveDr2wMetrics({
+        bandId: params.txBand,
+        baseDr2wDb,
+        powerW,
+        baseMufMhz: voacap.mufMhz,
+        baseFotMhz: voacap.fotMhz,
+        baseHpfMhz: voacap.hpfMhz,
+        baseLufMhz: voacap.lufMhz,
+        distanceKm,
+        basePathLossDb: voacap.pathLossDb,
+        baseSnrDb: voacap.snrDb,
+      });
+      voacap = {
+        ...voacap,
+        mufMhz: dr2wEval.mufMhz,
+        fotMhz: dr2wEval.fotMhz,
+        hpfMhz: dr2wEval.hpfMhz,
+        lufMhz: dr2wEval.lufMhz,
+        reliabilityPct: dr2wEval.reliabilityPct,
+        circuitOpen: dr2wEval.circuitOpen,
+        rating: dr2wEval.rating,
+        pathLossDb: dr2wEval.pathLossDb,
+        modeLabel: dr2wEval.modeLabel,
+        reason: dr2wEval.reason,
+      };
+    }
+  }
+
   const circuitOpen = params.weakSignalDigital
     ? voacap.circuitOpen || voacap.reliabilityPct >= 4
     : voacap.circuitOpen;
@@ -1901,6 +3039,7 @@ export function evaluateRemoteSignal(params: {
   rxAntennaId: AntennaId;
   rxRotorHeadingDeg: number;
   rxRfGainPct: number;
+  rxSwr?: number;
   conditions: PropagationConditions;
   sMeterDbPerStep?: number;
 }): SignalEvaluation {
@@ -1913,6 +3052,7 @@ export function evaluateRemoteSignal(params: {
     rxAntennaId,
     rxRotorHeadingDeg,
     rxRfGainPct,
+    rxSwr,
     conditions,
     sMeterDbPerStep,
   } = params;
@@ -1921,41 +3061,132 @@ export function evaluateRemoteSignal(params: {
   const bearingToTxDeg = calculateBearingDeg(rxQth, station.qth);
   const bearingToRxDeg = calculateBearingDeg(station.qth, rxQth);
 
+  // Always evaluate the operator's RX antenna, SWR, noise floor, and takeoff profile on the
+  // target station's operating band (`station.band`) so cross-band map dots and AI frequency
+  // buttons (20m/40m/80m) accurately reflect that antenna's real performance on each band.
+  const evalBand = station.band;
+  const effectiveRxSwr =
+    typeof rxSwr === 'number' && Number.isFinite(rxSwr)
+      ? rxSwr
+      : computeSwr(rxAntennaId, evalBand, 0, station.frequencyHz);
+  const swrRxLossDb = computeSwrRxLossDb(effectiveRxSwr);
+  const rxPerf = getEffectiveAntennaBandPerformance(rxAntennaId, evalBand);
   const rxAntennaGainDb =
-    computeAntennaGainDb(rxAntennaId, bearingToTxDeg, rxRotorHeadingDeg, rxBand) +
-    computeAntennaTakeoffBonusDb(rxAntennaId, rxBand, distanceKm);
+    computeAntennaGainDb(rxAntennaId, bearingToTxDeg, rxRotorHeadingDeg, evalBand) +
+    computeAntennaTakeoffBonusDb(rxAntennaId, evalBand, distanceKm) -
+    swrRxLossDb;
   const txAntennaGainDb =
-    computeAntennaGainDb(station.antennaId, bearingToRxDeg, station.rotorHeadingDeg, station.band) +
-    computeAntennaTakeoffBonusDb(station.antennaId, station.band, distanceKm);
+    computeAntennaGainDb(station.antennaId, bearingToRxDeg, station.rotorHeadingDeg, evalBand) +
+    computeAntennaTakeoffBonusDb(station.antennaId, evalBand, distanceKm);
 
   const voacap = evaluateVoacapPath({
-    bandId: station.band,
+    bandId: evalBand,
     txQth: station.qth,
     rxQth,
     powerW: station.powerW,
     txAntennaGainDb,
     rxAntennaGainDb,
+    rxAntennaNoiseRejectionDb: rxPerf.noiseRejectionDb,
     conditions,
   });
 
   const txPowerDbm = 10 * Math.log10(Math.max(0.1, station.powerW) * 1000);
   const rfGainOffset = (rxRfGainPct - 50) * 0.25;
-  const propPenaltyDb = voacap.circuitOpen ? 0 : 28;
+  const bandNoiseDbm = computeBandNoiseDbm(evalBand, conditions);
+  const noiseFloorDbm = Number((bandNoiseDbm - rxPerf.noiseRejectionDb + rfGainOffset * 0.5).toFixed(1));
+  const freqOffsetHz = station.frequencyHz - rxFrequencyHz;
+  const passbandToleranceHz = Math.min(1800, Math.max(450, (rxFilterWidthKhz * 1000) / 2 + 400));
+  const sameFreq = station.band === rxBand && Math.abs(freqOffsetHz) <= passbandToleranceHz;
+
+  if (isLiveDr2wActive(conditions) && conditions.dr2wDataset && distanceKm > 160) {
+    const baseDr2wDb = sampleDr2wGridSnrDb(
+      conditions.dr2wDataset.bands[evalBand],
+      station.qth.lat,
+      station.qth.lon
+    );
+    const dr2wEval = evaluateLiveDr2wMetrics({
+      bandId: evalBand,
+      baseDr2wDb,
+      powerW: station.powerW,
+      txAntennaGainDb,
+      rxAntennaGainDb,
+      rxNoiseRejectionDb: rxPerf.noiseRejectionDb,
+      baseMufMhz: voacap.mufMhz,
+      baseFotMhz: voacap.fotMhz,
+      baseHpfMhz: voacap.hpfMhz,
+      baseLufMhz: voacap.lufMhz,
+      distanceKm,
+      basePathLossDb: voacap.pathLossDb,
+      baseSnrDb: voacap.snrDb,
+    });
+    const propPenaltyDb = dr2wEval.circuitOpen ? 0 : 28;
+    const rxPowerDbm = Number(
+      (txPowerDbm + txAntennaGainDb + rxAntennaGainDb - dr2wEval.pathLossDb - propPenaltyDb + rfGainOffset).toFixed(1)
+    );
+    const inPassband = sameFreq && dr2wEval.circuitOpen;
+    const snrDb = Number((rxPowerDbm - noiseFloorDbm).toFixed(1));
+    const effectiveDbm =
+      station.band === rxBand && dr2wEval.circuitOpen ? Math.max(noiseFloorDbm, rxPowerDbm) : noiseFloorDbm;
+
+    return {
+      stationId: station.id,
+      distanceKm: Math.round(distanceKm),
+      bearingToTxDeg,
+      rxAntennaGainDb: Number(rxAntennaGainDb.toFixed(1)),
+      txAntennaGainDb: Number(txAntennaGainDb.toFixed(1)),
+      pathLossDb: dr2wEval.pathLossDb,
+      rxPowerDbm,
+      noiseFloorDbm,
+      snrDb,
+      sMeterText: dbmToSMeterText(effectiveDbm, sMeterDbPerStep),
+      sMeterNormalized: dbmToNormalizedMeter(effectiveDbm, sMeterDbPerStep),
+      auroraFlutter: 0,
+      inPassband,
+      freqOffsetHz,
+      propagationOpen: dr2wEval.circuitOpen,
+      propagationReason: dr2wEval.reason,
+      propagationRating: dr2wEval.rating,
+      reliabilityPct: dr2wEval.reliabilityPct,
+      mufMhz: dr2wEval.mufMhz,
+      fotMhz: dr2wEval.fotMhz,
+      lufMhz: dr2wEval.lufMhz,
+      dr2wSnrDb: dr2wEval.dr2wSnrDb,
+      dr2wColor: dr2wSnrToHexColor(dr2wEval.dr2wSnrDb, false),
+      dr2wSUnit: dr2wSnrToSUnit(dr2wEval.dr2wSnrDb, false),
+      dr2wModeHint: dr2wSnrToModeHint(dr2wEval.dr2wSnrDb, false),
+    };
+  }
+
+  const coupled = applyAntennaPropagationCoupling({
+    baseReliabilityPct: voacap.reliabilityPct,
+    baseRating: voacap.rating,
+    baseCircuitOpen: voacap.circuitOpen,
+    antennaGainDb: rxAntennaGainDb,
+    noiseRejectionDb: rxPerf.noiseRejectionDb,
+  });
+
+  const dr2wSnrDb = computeDr2wAreaSnrDb({
+    snrDb: voacap.snrDb,
+    reliabilityPct: coupled.reliabilityPct,
+    circuitOpen: coupled.circuitOpen,
+    rating: coupled.rating,
+  });
+  const isAurora = coupled.rating === 'Aurora';
+
+  const propPenaltyDb = coupled.circuitOpen ? 0 : 28;
   const rxPowerDbm = Number(
     (txPowerDbm + txAntennaGainDb + rxAntennaGainDb - voacap.pathLossDb - propPenaltyDb + rfGainOffset).toFixed(1)
   );
 
-  const rxPerf = getEffectiveAntennaBandPerformance(rxAntennaId, rxBand);
-  const bandRating = evaluateBandCondition(rxBand, conditions, rxQth);
-  const noiseFloorDbm = Number((bandRating.noiseDbm - rxPerf.noiseRejectionDb + rfGainOffset * 0.5).toFixed(1));
-
-  const freqOffsetHz = station.frequencyHz - rxFrequencyHz;
-  const passbandToleranceHz = Math.min(1800, Math.max(450, (rxFilterWidthKhz * 1000) / 2 + 400));
-  const sameFreq = station.band === rxBand && Math.abs(freqOffsetHz) <= passbandToleranceHz;
-  const inPassband = sameFreq && voacap.circuitOpen;
+  const inPassband = sameFreq && coupled.circuitOpen;
 
   const snrDb = Number((rxPowerDbm - noiseFloorDbm).toFixed(1));
-  const effectiveDbm = station.band === rxBand && voacap.circuitOpen ? Math.max(noiseFloorDbm, rxPowerDbm) : noiseFloorDbm;
+  const effectiveDbm = station.band === rxBand && coupled.circuitOpen ? Math.max(noiseFloorDbm, rxPowerDbm) : noiseFloorDbm;
+
+  const propagationReason =
+    !coupled.circuitOpen && voacap.circuitOpen
+      ? `Closed: Antenna/SWR attenuation (${coupled.reliabilityPct}% REL · ${rxAntennaGainDb.toFixed(1)} dBi)`
+      : voacap.reason;
 
   return {
     stationId: station.id,
@@ -1972,12 +3203,17 @@ export function evaluateRemoteSignal(params: {
     auroraFlutter: voacap.auroraFlutter,
     inPassband,
     freqOffsetHz,
-    propagationOpen: voacap.circuitOpen,
-    propagationReason: voacap.reason,
-    reliabilityPct: voacap.reliabilityPct,
+    propagationOpen: coupled.circuitOpen,
+    propagationReason,
+    propagationRating: coupled.rating,
+    reliabilityPct: coupled.reliabilityPct,
     mufMhz: voacap.mufMhz,
     fotMhz: voacap.fotMhz,
     lufMhz: voacap.lufMhz,
+    dr2wSnrDb,
+    dr2wColor: dr2wSnrToHexColor(dr2wSnrDb, isAurora),
+    dr2wSUnit: dr2wSnrToSUnit(dr2wSnrDb, isAurora),
+    dr2wModeHint: dr2wSnrToModeHint(dr2wSnrDb, isAurora),
   };
 }
 

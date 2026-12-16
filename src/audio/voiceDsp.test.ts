@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   computeAntennaPropagationRxProfile,
   computeCalibratedAfGain,
+  computeIdleWhiteNoiseDb,
   computeRadioVoiceFilterParams,
   computeRxDigitalAudioGain,
   computeSidetoneGain,
   computeTxAntennaAudioDrive,
+  computeTxAudioMeterLevel,
   createDiodeSaturationCurve,
   normalizeIncomingRxVoipFrame,
   processTxMicFrame,
@@ -192,3 +194,321 @@ test('Audio IN and OUT scale accurately with antenna capabilities, SWR mismatch,
   assert.ok(txResonantPa.sidetoneGainScale > txFoldbackMismatch.sidetoneGainScale);
   assert.ok(txResonantPa.propagationEfficiencyPct > txFoldbackMismatch.propagationEfficiencyPct + 40);
 });
+
+test('computeIdleWhiteNoiseDb produces live idle RX noise level responsive to RF gain, NR, band noise, and live Web Audio RMS', () => {
+  assert.equal(
+    computeIdleWhiteNoiseDb({
+      isPoweredOn: false,
+      rfGainPct: 80,
+      noiseReductionPct: 0,
+      noiseBlankerPct: 0,
+      filterWidthKhz: 2.4,
+      noiseFloorDbm: -102,
+      mode: 'USB',
+    }),
+    -55
+  );
+
+  // Scales live Web Audio rxAnalyser dBFS into a compact idle white-noise floor
+  const scaledLive = computeIdleWhiteNoiseDb({
+    isPoweredOn: true,
+    rfGainPct: 65,
+    noiseReductionPct: 48,
+    noiseBlankerPct: 0,
+    filterWidthKhz: 2.4,
+    noiseFloorDbm: -108,
+    mode: 'USB',
+    liveRxDb: -24.0,
+  });
+  assert.ok(scaledLive >= -48 && scaledLive <= -36, `Expected compact idle white noise, got ${scaledLive}`);
+
+  const quietRx = computeIdleWhiteNoiseDb({
+    isPoweredOn: true,
+    rfGainPct: 30,
+    noiseReductionPct: 90,
+    noiseBlankerPct: 50,
+    filterWidthKhz: 0.5,
+    noiseFloorDbm: -112,
+    mode: 'CW',
+    randomSample: 0.5,
+  });
+  const noisyRx = computeIdleWhiteNoiseDb({
+    isPoweredOn: true,
+    rfGainPct: 95,
+    noiseReductionPct: 0,
+    noiseBlankerPct: 0,
+    filterWidthKhz: 3.0,
+    noiseFloorDbm: -92,
+    mode: 'USB',
+    randomSample: 0.5,
+  });
+  assert.ok(quietRx > -55 && quietRx < noisyRx - 8, `Expected quiet ${quietRx} < noisy ${noisyRx}`);
+  assert.ok(noisyRx <= -34);
+});
+
+test('computeTxAudioMeterLevel displays live audio during Voice PTT (USB/AM/FM) and all digital modes (CW/RTTY/JTTY/SSTV/FT8)', () => {
+  // Off / RX returns idle floor
+  assert.equal(
+    computeTxAudioMeterLevel({
+      isPoweredOn: true,
+      isTransmitting: false,
+      mode: 'USB',
+      micEnabled: false,
+      nowSec: 1.0,
+    }).db,
+    -55
+  );
+
+  // Voice PTT with live mic audio reflects real level with visual VU headroom boost
+  const usbLive = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: true,
+    liveMicCallbackDb: -11.4,
+    liveTxAnalyserDb: -14.0,
+    txAudioDrive: 1.0,
+    nowSec: 1.2,
+  });
+  assert.equal(usbLive.db, -5.4);
+  assert.ok(usbLive.alcPct > 40);
+
+  // Voice PTT still displays clear active audio even if mic permission is pending/unavailable
+  const usbNoMic = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: false,
+    liveMicCallbackDb: null,
+    liveTxAnalyserDb: null,
+    txAudioDrive: 1.0,
+    nowSec: 1.2,
+  });
+  assert.ok(usbNoMic.db > -25 && usbNoMic.db < -5, `Expected strong USB PTT meter, got ${usbNoMic.db}`);
+
+  // FM/AM PTT displays carrier presence even without loud speech
+  const fmPtt = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'FM',
+    micEnabled: true,
+    liveMicCallbackDb: -52,
+    liveTxAnalyserDb: null,
+    txAudioDrive: 1.0,
+    nowSec: 1.5,
+  });
+  assert.ok(fmPtt.db > -16, `Expected FM carrier presence on PTT meter, got ${fmPtt.db}`);
+
+  // Digital modes (CW key-down vs key-up, RTTY, JTTY, SSTV, FT8) all display active audio
+  const cwDown = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'CW',
+    activeDigitalTx: 'CW',
+    micEnabled: false,
+    toneTelemetry: { mode: 'CW', markActive: true, freqHz: 720 },
+    nowSec: 2.0,
+  });
+  const cwUp = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'CW',
+    activeDigitalTx: 'CW',
+    micEnabled: false,
+    toneTelemetry: { mode: 'CW', markActive: false, freqHz: 720 },
+    nowSec: 2.0,
+  });
+  assert.ok(cwDown.db > cwUp.db + 15, `Expected CW key-down ${cwDown.db} > key-up ${cwUp.db}`);
+
+  for (const dig of ['RTTY', 'JTTY', 'SSTV', 'FT8', 'DIGITAL'] as const) {
+    const res = computeTxAudioMeterLevel({
+      isPoweredOn: true,
+      isTransmitting: true,
+      mode: dig === 'JTTY' ? 'RTTY' : dig,
+      activeDigitalTx: dig,
+      micEnabled: false,
+      toneTelemetry: { mode: dig, markActive: true, freqHz: 1500 },
+      nowSec: 2.5,
+    });
+    assert.ok(res.db > -15 && res.db <= -0.5, `Expected strong ${dig} TX meter, got ${res.db}`);
+    assert.ok(res.alcPct >= 40, `Expected active ${dig} ALC, got ${res.alcPct}`);
+  }
+});
+
+test('ALC meter rests at 0% on RX/CW key-up and responds accurately to speech, compression, power/PA, ATU tune, and SWR foldback', () => {
+  // RX and power-off must always read 0% ALC
+  assert.equal(
+    computeTxAudioMeterLevel({
+      isPoweredOn: false,
+      isTransmitting: true,
+      mode: 'USB',
+      micEnabled: true,
+      liveMicCallbackDb: -6,
+      nowSec: 1.0,
+    }).alcPct,
+    0
+  );
+  assert.equal(
+    computeTxAudioMeterLevel({
+      isPoweredOn: true,
+      isTransmitting: false,
+      mode: 'USB',
+      micEnabled: true,
+      liveMicCallbackDb: -6,
+      nowSec: 1.0,
+    }).alcPct,
+    0
+  );
+
+  // CW key-up rests at 0% ALC while key-down engages ALC
+  const cwKeyUp = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'CW',
+    activeDigitalTx: 'CW',
+    micEnabled: false,
+    toneTelemetry: { mode: 'CW', markActive: false, freqHz: 700 },
+    swr: 1.2,
+    txPowerW: 50,
+    nowSec: 1.5,
+  });
+  const cwKeyDown = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'CW',
+    activeDigitalTx: 'CW',
+    micEnabled: false,
+    toneTelemetry: { mode: 'CW', markActive: true, freqHz: 700 },
+    swr: 1.2,
+    txPowerW: 50,
+    nowSec: 1.5,
+  });
+  assert.equal(cwKeyUp.alcPct, 0);
+  assert.ok(cwKeyDown.alcPct >= 45 && cwKeyDown.alcPct <= 85, `Expected normal CW key-down ALC, got ${cwKeyDown.alcPct}`);
+
+  // SSB quiet room stays near zero ALC, normal speech peaks cleanly, higher compression raises ALC
+  const ssbQuiet = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: true,
+    liveMicCallbackDb: -52,
+    liveTxAnalyserDb: -54,
+    compressionPct: 5,
+    swr: 1.15,
+    txPowerW: 50,
+    nowSec: 2.0,
+  });
+  const ssbSoft = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: true,
+    liveMicCallbackDb: -26,
+    compressionPct: 5,
+    swr: 1.15,
+    txPowerW: 50,
+    nowSec: 2.0,
+  });
+  const ssbNormal = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: true,
+    liveMicCallbackDb: -15,
+    compressionPct: 10,
+    swr: 1.15,
+    txPowerW: 50,
+    nowSec: 2.0,
+  });
+  const ssbHighComp = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: true,
+    liveMicCallbackDb: -15,
+    compressionPct: 85,
+    swr: 1.15,
+    txPowerW: 50,
+    nowSec: 2.0,
+  });
+  assert.ok(ssbQuiet.alcPct <= 12, `Expected quiet SSB ALC <= 12%, got ${ssbQuiet.alcPct}`);
+  assert.ok(ssbSoft.alcPct > ssbQuiet.alcPct && ssbNormal.alcPct > ssbSoft.alcPct);
+  assert.ok(ssbNormal.alcPct >= 45 && ssbNormal.alcPct <= 75, `Expected nominal SSB ALC, got ${ssbNormal.alcPct}`);
+  assert.ok(ssbHighComp.alcPct > ssbNormal.alcPct + 10, `Expected high compression ALC ${ssbHighComp.alcPct} > ${ssbNormal.alcPct}`);
+
+  // High SWR foldback pushes ALC into red zone (>80%)
+  const matchedSwr = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'FT8',
+    activeDigitalTx: 'FT8',
+    micEnabled: false,
+    toneTelemetry: { mode: 'FT8', markActive: true, freqHz: 1500 },
+    swr: 1.15,
+    txPowerW: 50,
+    nowSec: 3.0,
+  });
+  const highSwr = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'FT8',
+    activeDigitalTx: 'FT8',
+    micEnabled: false,
+    toneTelemetry: { mode: 'FT8', markActive: true, freqHz: 1500 },
+    swr: 4.5,
+    txPowerW: 50,
+    nowSec: 3.0,
+  });
+  assert.ok(highSwr.alcPct >= 85 && highSwr.alcPct > matchedSwr.alcPct + 20, `Expected SWR foldback ALC ${highSwr.alcPct} >> ${matchedSwr.alcPct}`);
+
+  // TX power and PA boost scale ALC smoothly
+  const qrp = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'FM',
+    micEnabled: true,
+    liveMicCallbackDb: -52,
+    swr: 1.2,
+    txPowerW: 5,
+    paActive: false,
+    nowSec: 4.0,
+  });
+  const highPowerPa = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'FM',
+    micEnabled: true,
+    liveMicCallbackDb: -52,
+    swr: 1.2,
+    txPowerW: 100,
+    paActive: true,
+    nowSec: 4.0,
+  });
+  assert.ok(highPowerPa.alcPct > qrp.alcPct + 10, `Expected high power + PA ALC ${highPowerPa.alcPct} > QRP ${qrp.alcPct}`);
+
+  // ATU tuning engages ALC and rises under mismatch
+  const atuMatched = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: false,
+    isTuningAtu: true,
+    swr: 1.2,
+    nowSec: 5.0,
+  });
+  const atuMismatch = computeTxAudioMeterLevel({
+    isPoweredOn: true,
+    isTransmitting: true,
+    mode: 'USB',
+    micEnabled: false,
+    isTuningAtu: true,
+    swr: 4.2,
+    nowSec: 5.0,
+  });
+  assert.ok(atuMatched.alcPct >= 20 && atuMatched.alcPct <= 40);
+  assert.ok(atuMismatch.alcPct > atuMatched.alcPct + 20);
+});
+
+
+

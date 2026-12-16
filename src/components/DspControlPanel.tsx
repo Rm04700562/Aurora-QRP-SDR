@@ -202,11 +202,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
             className={`font-mono-tabular text-[10px] font-semibold ${
               !isPoweredOn ? 'text-slate-500' : foldbackActive ? 'text-amber-300' : 'text-emerald-300'
             }`}
-            title={
-              foldbackActive
-                ? 'SWR foldback is limiting forward RF output power'
-                : 'Actual forward RF output into antenna feedline'
-            }
           >
             {isPoweredOn
               ? foldbackActive
@@ -298,7 +293,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
                   ? 'bg-red-500/20 border-red-400 text-red-200 hover:bg-red-500 hover:text-white'
                   : 'bg-[#0e1725] border-[#2b425e] text-slate-200 hover:border-sky-400'
               }`}
-              title="Run Automatic Antenna Tuner (ATU) to minimize SWR"
             >
               {isTuningAtu ? 'Tuning...' : 'Tune'}
             </button>
@@ -342,7 +336,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
                   ? 'text-emerald-300'
                   : 'text-slate-400'
               }`}
-              title="Linear PA output status (500W max; trips safely above 2.0 SWR)"
             >
               {!isPoweredOn
                 ? 'OFF'
@@ -370,7 +363,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
                   ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
                   : 'bg-[#0a1019] border-[#25374d] text-slate-300 hover:border-sky-400/60 hover:text-white'
               }`}
-              title="Toggle external 500W solid-state linear power amplifier"
             >
               {paEnabled ? 'PA On' : 'PA Off'}
             </button>
@@ -390,7 +382,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
                     ? 'bg-sky-500 border-sky-400 text-slate-950 font-bold'
                     : 'bg-[#0a1019] border-[#1f3045] text-slate-300 hover:border-sky-400/50 hover:text-white'
                 }`}
-                title="+7 dB gain stage (5x exciter drive)"
               >
                 5x
               </button>
@@ -408,7 +399,6 @@ export const DspControlPanel: React.FC<DspControlPanelProps> = ({
                     ? 'bg-sky-500 border-sky-400 text-slate-950 font-bold'
                     : 'bg-[#0a1019] border-[#1f3045] text-slate-300 hover:border-sky-400/50 hover:text-white'
                 }`}
-                title="+10 dB gain stage (10x exciter drive, 500W max)"
               >
                 10x
               </button>

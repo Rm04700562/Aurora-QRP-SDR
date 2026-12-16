@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import fs from 'fs';
 import express from 'express';
@@ -10,6 +11,7 @@ import type {
   AntennaId,
   BandId,
   CallsignRecord,
+  Dr2wAreaId,
   DxClusterSpot,
   PropagationConditions,
   QsoEntry,
@@ -17,17 +19,21 @@ import type {
   RemoteStation,
 } from './src/types/radio';
 import {
+  buildConditionsFromDr2wDataset,
   computeHourlyPropagationSnapshot,
   DEFAULT_TX_POWER_W,
   evaluateVoacapPath,
   getMsUntilNextUtcHour,
   getNextTopOfHourUtcLabel,
+  isLiveDr2wActive,
   isPropagationSnapshotStale,
   maidenheadFromLatLon,
   MAX_TX_POWER_W,
-  parseNoaaSwpcFeeds,
+  resolveNearestDr2wArea,
   ssnFromSfi,
+  syncLivePropagationClock,
 } from './src/radio/physics';
+import { fetchDr2wDataset } from './src/radio/dr2wServer';
 import {
   formatHrCallsign,
   getHrCountrySpec,
@@ -39,6 +45,7 @@ import {
   sanitizeJttyText,
   sanitizeRttyText,
 } from './src/radio/digitalModes';
+import { sanitizeStationPowerW } from './src/radio/vfoSync';
 
 import {
   ADMIN_OPERATOR_CALLSIGN,
@@ -50,6 +57,32 @@ import {
   normalizeTargetCallsign,
   validateModerationRequest,
 } from './src/server/adminModeration';
+import {
+  getArrlNewsStatusMetadata,
+  getArrlNewsVoiceBulletin,
+  getMsUntilNextArrlNewsUpdate,
+  pollAndRefreshArrlNews,
+  resolveArrlNewsBand,
+  shouldPollArrlNews,
+} from './src/server/arrlNewsService';
+import {
+  getHam40mQsoAudio,
+  getHam40mQsoMetadata,
+  normalizeHam40mTopicIndex,
+  prewarmHam40mQso,
+} from './src/server/ham40mQsoService';
+import {
+  buildRoamingAiClusterSpot,
+  generateRoamingAiCqAudio,
+  generateRoamingAiQsoReply,
+  getCurrentRoamingAiState,
+  prewarmRoamingAiCqAudio,
+  resetRoamingAiSession,
+  roamToNextBand,
+  setRoamingAiTransmitting,
+  summonRoamingAiToFrequency,
+} from './src/server/roamingAiQsoService';
+import { QsoLogStore } from './src/server/qsoLogStore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,6 +91,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const CALLSIGN_STORE_PATH = path.resolve(__dirname, '.aurora-callsigns.json');
+const QSO_LOG_STORE_PATH = path.resolve(__dirname, '.aurora-qso-logbook.json');
 
 interface ClientConnection {
   ws: WebSocket;
@@ -227,8 +261,24 @@ function pruneServerClusterSpots(nowMs = Date.now()): boolean {
   return true;
 }
 
-// Strictly real user-logged QSOs only (zero simulated seed entries)
-const qsoLog: QsoEntry[] = [];
+function upsertRoamingAiClusterSpot(spot: DxClusterSpot) {
+  for (let i = dxClusterSpots.length - 1; i >= 0; i -= 1) {
+    if (dxClusterSpots[i].id.startsWith('spot-roaming-ai-')) {
+      dxClusterSpots.splice(i, 1);
+    }
+  }
+  dxClusterSpots.unshift(spot);
+  if (dxClusterSpots.length > 100) dxClusterSpots.pop();
+  broadcastToAll({ type: 'cluster:sync', spots: dxClusterSpots });
+}
+
+function broadcastRoamingAiState() {
+  const state = getCurrentRoamingAiState(sharedPropagation);
+  broadcastToAll({ type: 'roaming-ai:state', state });
+}
+
+// Permanent, uncapped disk-backed store for real user-logged QSOs (only removed manually)
+const qsoLogStore = new QsoLogStore(QSO_LOG_STORE_PATH);
 
 function nowUtcLabel(): string {
   return new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
@@ -353,61 +403,89 @@ function relayBandRfActivity(
   }
 }
 
-function broadcastPropagation() {
+function broadcastPropagation(meta?: { originClientId?: string; clientSeq?: number }) {
   broadcastToAll({
     type: 'propagation:state',
     conditions: sharedPropagation,
+    ...(meta?.originClientId ? { originClientId: meta.originClientId } : {}),
+    ...(typeof meta?.clientSeq === 'number' ? { clientSeq: meta.clientSeq } : {}),
   });
+}
+
+let pendingArrlNewsSync: Promise<void> | null = null;
+async function syncArrlNewsBulletin(prewarmAllBands = true): Promise<void> {
+  if (pendingArrlNewsSync) return pendingArrlNewsSync;
+  pendingArrlNewsSync = pollAndRefreshArrlNews(sharedPropagation, { prewarmAllBands })
+    .then((result) => {
+      if (result.changed) {
+        broadcastToAll({
+          type: 'arrl-news:updated',
+          version: result.version,
+          headlinesFingerprint: result.headlinesFingerprint,
+          updatedUtc: result.updatedUtc,
+          nextUpdateUtc: result.nextUpdateUtc,
+          headlines: result.headlines,
+          source: result.source,
+        });
+      }
+    })
+    .catch(() => {
+      // Non-fatal; next scheduled check or client request retries cleanly
+    })
+    .finally(() => {
+      pendingArrlNewsSync = null;
+    });
+  return pendingArrlNewsSync;
 }
 
 const PROPAGATION_REFRESH_MS = 3_600_000;
 let pendingPropagationRefresh: Promise<PropagationConditions> | null = null;
 let lastPropagationSyncedBucket = -1;
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+async function fetchLiveDr2wConditions(params?: {
+  area?: Dr2wAreaId;
+  utcHour?: number;
+  forceRefresh?: boolean;
+}): Promise<PropagationConditions> {
+  const nowMs = Date.now();
+  const currentUtcHour = new Date(nowMs).getUTCHours();
+  const area = params?.area ?? 'europe';
+  const targetUtcHour =
+    typeof params?.utcHour === 'number' && Number.isFinite(params.utcHour)
+      ? ((Math.floor(params.utcHour) % 24) + 24) % 24
+      : currentUtcHour;
+
+  const dataset = await fetchDr2wDataset(area, targetUtcHour, Boolean(params?.forceRefresh));
+  const built = buildConditionsFromDr2wDataset(dataset, nowMs);
+  if (targetUtcHour === currentUtcHour) {
+    const d = new Date(nowMs);
+    return {
+      ...built,
+      utcHour: Number((d.getUTCHours() + d.getUTCMinutes() / 60).toFixed(2)),
+    };
   }
+  return built;
 }
 
-async function refreshHourlyPropagation(): Promise<PropagationConditions> {
-  if (pendingPropagationRefresh) {
+async function refreshHourlyPropagation(forceRefresh = false): Promise<PropagationConditions> {
+  if (pendingPropagationRefresh && !forceRefresh) {
     return pendingPropagationRefresh;
   }
 
   pendingPropagationRefresh = (async () => {
-    let parsedLive: ReturnType<typeof parseNoaaSwpcFeeds> | undefined;
-
+    const nowMs = Date.now();
     try {
-      const [fluxData, kpData, solarCycleData] = await Promise.allSettled([
-        fetchJsonWithTimeout('https://services.swpc.noaa.gov/json/f107_cm_flux.json'),
-        fetchJsonWithTimeout('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'),
-        fetchJsonWithTimeout('https://services.swpc.noaa.gov/json/solar-cycle/observed-solar-cycle-indices.json'),
-      ]);
-
-      parsedLive = parseNoaaSwpcFeeds({
-        fluxData: fluxData.status === 'fulfilled' ? fluxData.value : undefined,
-        kpData: kpData.status === 'fulfilled' ? kpData.value : undefined,
-        solarCycleData: solarCycleData.status === 'fulfilled' ? solarCycleData.value : undefined,
+      sharedPropagation = await fetchLiveDr2wConditions({
+        area: 'europe',
+        forceRefresh: true,
       });
     } catch {
-      // Offline/sandboxed environments fall back smoothly to hourly solar model
+      sharedPropagation = computeHourlyPropagationSnapshot(nowMs);
     }
 
-    const nowMs = Date.now();
-    const hasLive =
-      parsedLive !== undefined &&
-      (parsedLive.sfi !== undefined || parsedLive.kIndex !== undefined || parsedLive.ssn !== undefined);
-
-    sharedPropagation = computeHourlyPropagationSnapshot(nowMs, hasLive ? parsedLive : undefined);
     lastPropagationSyncedBucket = Math.floor(nowMs / 3_600_000);
     broadcastPropagation();
+    void syncArrlNewsBulletin(true);
     return sharedPropagation;
   })().finally(() => {
     pendingPropagationRefresh = null;
@@ -426,7 +504,28 @@ async function ensureFreshHourlyPropagation(): Promise<PropagationConditions> {
   ) {
     return refreshHourlyPropagation();
   }
+  sharedPropagation = syncLivePropagationClock(sharedPropagation, nowMs);
   return sharedPropagation;
+}
+
+function parsePropagationQueryParams(source: Record<string, unknown>): {
+  area: Dr2wAreaId;
+  utcHour?: number;
+} {
+  const lat = Number(source.lat);
+  const lon = Number(source.lon);
+  const rawHour = Number(source.utcHour);
+  const area =
+    Number.isFinite(lat) && Number.isFinite(lon)
+      ? resolveNearestDr2wArea({ lat, lon })
+      : typeof source.area === 'string'
+      ? resolveNearestDr2wArea(undefined)
+      : 'europe';
+  const utcHour =
+    Number.isFinite(rawHour) && rawHour >= 0 && rawHour < 24
+      ? Math.floor(rawHour)
+      : undefined;
+  return { area, utcHour };
 }
 
 function verifyAdminBearer(authHeader: string | undefined): boolean {
@@ -435,7 +534,7 @@ function verifyAdminBearer(authHeader: string | undefined): boolean {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -446,29 +545,317 @@ async function startServer() {
     });
   });
 
-  app.get('/api/propagation', async (_req, res) => {
-    const conditions = await ensureFreshHourlyPropagation();
+  app.get('/api/propagation', async (req, res) => {
+    const { area, utcHour } = parsePropagationQueryParams(req.query as Record<string, unknown>);
     const nowMs = Date.now();
+    const currentUtcHour = new Date(nowMs).getUTCHours();
+
+    let conditions: PropagationConditions;
+    if (area === 'europe' && (utcHour === undefined || utcHour === currentUtcHour)) {
+      conditions = await ensureFreshHourlyPropagation();
+    } else {
+      try {
+        conditions = await fetchLiveDr2wConditions({ area, utcHour, forceRefresh: false });
+      } catch {
+        conditions = await ensureFreshHourlyPropagation();
+      }
+    }
+
     res.json({
       conditions: {
         ...conditions,
         nextUpdateUtc: conditions.nextUpdateUtc ?? getNextTopOfHourUtcLabel(nowMs),
       },
-      voacapEngine: 'ITU-R P.533 / VOACAP',
+      voacapEngine: 'DR2W DX Propagation (VOACAPL / dr2w.de)',
       refreshIntervalMs: PROPAGATION_REFRESH_MS,
       nextUpdateInMs: getMsUntilNextUtcHour(nowMs),
     });
   });
 
-  app.post('/api/propagation/refresh', async (_req, res) => {
-    const conditions = await refreshHourlyPropagation();
+  app.post('/api/propagation/refresh', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { area, utcHour } = parsePropagationQueryParams(body);
     const nowMs = Date.now();
+    const currentUtcHour = new Date(nowMs).getUTCHours();
+
+    let conditions: PropagationConditions;
+    if (area === 'europe' && (utcHour === undefined || utcHour === currentUtcHour)) {
+      conditions = await refreshHourlyPropagation(true);
+    } else {
+      try {
+        conditions = await fetchLiveDr2wConditions({ area, utcHour, forceRefresh: true });
+      } catch {
+        conditions = await refreshHourlyPropagation(true);
+      }
+    }
+
     res.json({
       conditions,
-      voacapEngine: 'ITU-R P.533 / VOACAP',
+      voacapEngine: 'DR2W DX Propagation (VOACAPL / dr2w.de)',
       refreshIntervalMs: PROPAGATION_REFRESH_MS,
       nextUpdateInMs: getMsUntilNextUtcHour(nowMs),
     });
+  });
+
+  app.get('/api/arrl-news/meta', async (_req, res) => {
+    const conditions = await ensureFreshHourlyPropagation();
+    res.json(getArrlNewsStatusMetadata(conditions, Date.now()));
+  });
+
+  app.get('/api/arrl-news/audio', async (req, res) => {
+    const band = resolveArrlNewsBand(req.query.band ?? '20m');
+    if (!band) {
+      res.status(400).json({ error: 'Unsupported ARRL News band. Use band=20m or band=80m.' });
+      return;
+    }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const conditions = await ensureFreshHourlyPropagation();
+      const payload = await getArrlNewsVoiceBulletin(band, conditions, forceRefresh);
+      res.json(payload);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to generate ARRL News AI voice broadcast.';
+      const status = message.includes('GEMINI_API_KEY') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/ham40m-qso/meta', (_req, res) => {
+    res.json(getHam40mQsoMetadata());
+  });
+
+  app.get('/api/ham40m-qso/audio', async (req, res) => {
+    const topicIndex = normalizeHam40mTopicIndex(req.query.topic ?? 0);
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    try {
+      const conditions = await ensureFreshHourlyPropagation();
+      const payload = await getHam40mQsoAudio(topicIndex, conditions, forceRefresh);
+      res.json(payload);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to generate 40m ham radio AI conversation.';
+      const status = message.includes('GEMINI_API_KEY') ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Roaming AI HF Operator & Full Interactive QSO API
+  // -------------------------------------------------------------------------
+  const getNonBlockingPropagationSnapshot = (): PropagationConditions => {
+    const nowMs = Date.now();
+    const currentBucket = Math.floor(nowMs / 3_600_000);
+    if (
+      !pendingPropagationRefresh &&
+      (lastPropagationSyncedBucket !== currentBucket ||
+        isPropagationSnapshotStale(sharedPropagation, nowMs))
+    ) {
+      void refreshHourlyPropagation();
+    }
+    return syncLivePropagationClock(sharedPropagation, nowMs);
+  };
+
+  app.get('/api/roaming-ai/state', (_req, res) => {
+    const conditions = getNonBlockingPropagationSnapshot();
+    res.json({ state: getCurrentRoamingAiState(conditions) });
+  });
+
+  app.post('/api/roaming-ai/roam', (req, res) => {
+    const conditions = getNonBlockingPropagationSnapshot();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '80m'];
+    const rawBand = typeof body.band === 'string' ? body.band : '';
+    const preferredBand = allowedBands.includes(rawBand as BandId) ? (rawBand as BandId) : undefined;
+    const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
+    const userQth =
+      rawQth && Number.isFinite(Number(rawQth.lat)) && Number.isFinite(Number(rawQth.lon))
+        ? {
+            lat: Number(rawQth.lat),
+            lon: Number(rawQth.lon),
+            grid: typeof rawQth.grid === 'string' ? rawQth.grid.slice(0, 8) : 'IO91',
+          }
+        : undefined;
+    const userAntennaId = typeof body.userAntennaId === 'string' ? (body.userAntennaId as AntennaId) : undefined;
+    const userRotorHeadingDeg =
+      typeof body.userRotorHeadingDeg === 'number' && Number.isFinite(body.userRotorHeadingDeg)
+        ? body.userRotorHeadingDeg
+        : undefined;
+
+    const result = roamToNextBand(conditions, {
+      force: true,
+      preferredBand,
+      userQth,
+      userAntennaId,
+      userRotorHeadingDeg,
+    });
+    upsertRoamingAiClusterSpot(result.spot);
+    broadcastRoamingAiState();
+    void prewarmRoamingAiCqAudio(conditions);
+    res.json({ state: result.state, roamed: result.roamed });
+  });
+
+  app.post('/api/roaming-ai/summon', (req, res) => {
+    const conditions = getNonBlockingPropagationSnapshot();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
+    const band: BandId =
+      typeof body.band === 'string' && allowedBands.includes(body.band as BandId)
+        ? (body.band as BandId)
+        : '20m';
+    const frequencyHz =
+      typeof body.frequencyHz === 'number' && Number.isFinite(body.frequencyHz)
+        ? body.frequencyHz
+        : 14_235_000;
+    const mode = typeof body.mode === 'string' ? (body.mode as RadioMode) : undefined;
+    const userCallsign = typeof body.userCallsign === 'string' ? sanitizeCallsign(body.userCallsign) : undefined;
+    const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
+    const userQth =
+      rawQth && Number.isFinite(Number(rawQth.lat)) && Number.isFinite(Number(rawQth.lon))
+        ? {
+            lat: Number(rawQth.lat),
+            lon: Number(rawQth.lon),
+            grid: typeof rawQth.grid === 'string' ? rawQth.grid.slice(0, 8) : 'IO91',
+          }
+        : undefined;
+    const userAntennaId = typeof body.userAntennaId === 'string' ? (body.userAntennaId as AntennaId) : undefined;
+    const userRotorHeadingDeg =
+      typeof body.userRotorHeadingDeg === 'number' && Number.isFinite(body.userRotorHeadingDeg)
+        ? body.userRotorHeadingDeg
+        : undefined;
+    const userPowerW =
+      typeof body.userPowerW === 'number' && Number.isFinite(body.userPowerW) ? body.userPowerW : undefined;
+    const userSwr =
+      typeof body.userSwr === 'number' && Number.isFinite(body.userSwr) ? body.userSwr : undefined;
+
+    const result = summonRoamingAiToFrequency({
+      band,
+      frequencyHz,
+      mode,
+      userCallsign,
+      userQth,
+      userAntennaId,
+      userRotorHeadingDeg,
+      userPowerW,
+      userSwr,
+      propagation: conditions,
+    });
+    if (result.reachable) {
+      upsertRoamingAiClusterSpot(result.spot);
+      broadcastRoamingAiState();
+      void prewarmRoamingAiCqAudio(conditions);
+    }
+    res.json({
+      state: result.state,
+      reachable: result.reachable,
+      noCopyReason: result.noCopyReason,
+      recommendedBearingDeg: result.recommendedBearingDeg,
+      openBandsHint: result.openBandsHint,
+    });
+  });
+
+  app.get('/api/roaming-ai/cq-audio', async (_req, res) => {
+    try {
+      const conditions = getNonBlockingPropagationSnapshot();
+      const payload = await generateRoamingAiCqAudio(conditions);
+      setRoamingAiTransmitting(true);
+      broadcastRoamingAiState();
+      setTimeout(() => {
+        setRoamingAiTransmitting(false);
+        broadcastRoamingAiState();
+      }, 5500);
+      res.json(payload);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to generate roaming AI CQ audio.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/roaming-ai/qso-turn', async (req, res) => {
+    try {
+      const conditions = getNonBlockingPropagationSnapshot();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const userCallsign = sanitizeCallsign(body.userCallsign);
+      const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
+      const userQth =
+        rawQth && Number.isFinite(Number(rawQth.lat)) && Number.isFinite(Number(rawQth.lon))
+          ? {
+              lat: Number(rawQth.lat),
+              lon: Number(rawQth.lon),
+              grid: typeof rawQth.grid === 'string' ? rawQth.grid.slice(0, 8) : 'IO91',
+            }
+          : { lat: 51.5, lon: -0.1, grid: 'IO91' };
+
+      const currentState = getCurrentRoamingAiState(conditions);
+      const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
+      const band: BandId =
+        typeof body.band === 'string' && allowedBands.includes(body.band as BandId)
+          ? (body.band as BandId)
+          : currentState.station.band;
+      const frequencyHz =
+        typeof body.frequencyHz === 'number' && Number.isFinite(body.frequencyHz)
+          ? body.frequencyHz
+          : currentState.station.frequencyHz;
+      const mode: RadioMode =
+        typeof body.mode === 'string' ? (body.mode as RadioMode) : currentState.station.mode;
+      const userAntennaId = typeof body.userAntennaId === 'string' ? (body.userAntennaId as AntennaId) : undefined;
+      const userRotorHeadingDeg =
+        typeof body.userRotorHeadingDeg === 'number' && Number.isFinite(body.userRotorHeadingDeg)
+          ? body.userRotorHeadingDeg
+          : undefined;
+      const userSwr =
+        typeof body.userSwr === 'number' && Number.isFinite(body.userSwr) ? body.userSwr : undefined;
+
+      const response = await generateRoamingAiQsoReply({
+        userCallsign,
+        userQth,
+        userMessage: typeof body.userMessage === 'string' ? body.userMessage.slice(0, 500) : undefined,
+        userAudioBase64: typeof body.userAudioBase64 === 'string' ? body.userAudioBase64 : undefined,
+        userAudioMimeType: typeof body.userAudioMimeType === 'string' ? body.userAudioMimeType : undefined,
+        band,
+        frequencyHz,
+        mode,
+        userPowerW: typeof body.userPowerW === 'number' ? body.userPowerW : 100,
+        userAntennaId,
+        userRotorHeadingDeg,
+        userSwr,
+        userAntennaName: typeof body.userAntennaName === 'string' ? body.userAntennaName : undefined,
+        snrDb: typeof body.snrDb === 'number' ? body.snrDb : undefined,
+        propagation: conditions,
+        resetSession: Boolean(body.resetSession),
+        autoSummonToFreq: Boolean(body.autoSummonToFreq),
+      });
+
+      if (!response.noCopy) {
+        if (
+          response.state.station.band !== currentState.station.band ||
+          response.state.station.frequencyHz !== currentState.station.frequencyHz
+        ) {
+          upsertRoamingAiClusterSpot(buildRoamingAiClusterSpot(response.state));
+        }
+
+        setRoamingAiTransmitting(true);
+        broadcastRoamingAiState();
+        const txHoldMs = Math.min(10_000, Math.max(3000, response.replyText.length * 52));
+        setTimeout(() => {
+          setRoamingAiTransmitting(false);
+          broadcastRoamingAiState();
+        }, txHoldMs);
+      }
+
+      res.json(response);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to generate roaming AI QSO reply.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/roaming-ai/reset', (req, res) => {
+    const conditions = getNonBlockingPropagationSnapshot();
+    const userCallsign = sanitizeCallsign(req.body?.userCallsign);
+    const state = resetRoamingAiSession(userCallsign, conditions);
+    broadcastRoamingAiState();
+    res.json({ state });
   });
 
   app.get('/api/stations', (req, res) => {
@@ -772,48 +1159,37 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------------------
-  // QSO Logbook API
+  // QSO Logbook API (Permanent, uncapped storage unless manually removed)
   // -------------------------------------------------------------------------
   app.get('/api/qsos', (_req, res) => {
-    res.json({ qsos: qsoLog });
+    res.json({
+      qsos: qsoLogStore.getAll(),
+      deletedIds: qsoLogStore.getDeletedIds(),
+    });
   });
 
   app.post('/api/qsos', (req, res) => {
     const body = req.body ?? {};
-    const callsign = sanitizeCallsign(body.callsign);
-    if (!callsign) {
+    const entry = qsoLogStore.add(body);
+    if (!entry) {
       res.status(400).json({ error: 'Callsign is required' });
       return;
     }
-    const entry: QsoEntry = {
-      id: `qso-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      timestampUtc:
-        typeof body.timestampUtc === 'string' && body.timestampUtc.trim()
-          ? body.timestampUtc.trim().slice(0, 32)
-          : nowUtcLabel(),
-      callsign,
-      band: (body.band as BandId) || '20m',
-      frequencyHz: Number(body.frequencyHz) || 14_250_000,
-      mode: (body.mode as RadioMode) || 'USB',
-      rstSent: typeof body.rstSent === 'string' ? body.rstSent.slice(0, 6) : '59',
-      rstRcvd: typeof body.rstRcvd === 'string' ? body.rstRcvd.slice(0, 6) : '59',
-      powerW: Math.max(0.1, Math.min(MAX_TX_POWER_W, Number(body.powerW) || DEFAULT_TX_POWER_W)),
-      grid: typeof body.grid === 'string' ? body.grid.toUpperCase().slice(0, 8) : '',
-      notes: typeof body.notes === 'string' ? body.notes.slice(0, 160) : '',
-    };
-    qsoLog.unshift(entry);
-    if (qsoLog.length > 200) qsoLog.pop();
     res.status(201).json({ qso: entry });
   });
 
+  app.post('/api/qsos/sync', (req, res) => {
+    const body = req.body ?? {};
+    const incomingQsos = Array.isArray(body.qsos) ? body.qsos : [];
+    const incomingDeletedIds = Array.isArray(body.deletedIds) ? body.deletedIds : [];
+    const result = qsoLogStore.syncBatch(incomingQsos, incomingDeletedIds);
+    res.json(result);
+  });
+
   app.delete('/api/qsos/:id', (req, res) => {
-    const idx = qsoLog.findIndex((q) => q.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
-    qsoLog.splice(idx, 1);
-    res.json({ ok: true });
+    const id = req.params.id;
+    qsoLogStore.remove(id);
+    res.json({ ok: true, id });
   });
 
   // -------------------------------------------------------------------------
@@ -1193,6 +1569,7 @@ async function startServer() {
         clientId,
         propagation: sharedPropagation,
         clusterSpots: dxClusterSpots,
+        roamingAi: getCurrentRoamingAiState(sharedPropagation),
       })
     );
     broadcastAllStations();
@@ -1227,23 +1604,27 @@ async function startServer() {
           serverId: typeof msg.serverId === 'string' ? msg.serverId : conn.station.serverId,
           groupId: typeof msg.groupId === 'string' ? msg.groupId : conn.station.groupId,
           band: (msg.band as BandId) ?? conn.station.band,
-          frequencyHz: typeof msg.frequencyHz === 'number' ? msg.frequencyHz : conn.station.frequencyHz,
+          frequencyHz:
+            typeof msg.frequencyHz === 'number' && Number.isFinite(msg.frequencyHz) && msg.frequencyHz > 0
+              ? msg.frequencyHz
+              : conn.station.frequencyHz,
           mode: (msg.mode as RadioMode) ?? conn.station.mode,
-          powerW:
-            typeof msg.powerW === 'number'
-              ? Math.max(0.1, Math.min(MAX_TX_POWER_W, msg.powerW))
-              : conn.station.powerW,
+          powerW: sanitizeStationPowerW(msg.powerW, conn.station.powerW),
           antennaId: (msg.antennaId as AntennaId) ?? conn.station.antennaId,
           rotorHeadingDeg:
-            typeof msg.rotorHeadingDeg === 'number'
+            typeof msg.rotorHeadingDeg === 'number' && Number.isFinite(msg.rotorHeadingDeg)
               ? ((msg.rotorHeadingDeg % 360) + 360) % 360
               : conn.station.rotorHeadingDeg,
           qth: (() => {
             const rawQth =
               msg.qth && typeof msg.qth === 'object'
                 ? {
-                    lat: Number((msg.qth as { lat?: number }).lat ?? conn.station.qth.lat),
-                    lon: Number((msg.qth as { lon?: number }).lon ?? conn.station.qth.lon),
+                    lat: Number.isFinite(Number((msg.qth as { lat?: number }).lat))
+                      ? Number((msg.qth as { lat?: number }).lat)
+                      : conn.station.qth.lat,
+                    lon: Number.isFinite(Number((msg.qth as { lon?: number }).lon))
+                      ? Number((msg.qth as { lon?: number }).lon)
+                      : conn.station.qth.lon,
                     grid: String((msg.qth as { grid?: string }).grid ?? conn.station.qth.grid).slice(0, 8),
                   }
                 : conn.station.qth;
@@ -1408,26 +1789,44 @@ async function startServer() {
           const c = msg.conditions as Partial<PropagationConditions>;
           const nowMs = Date.now();
           const nextSfi =
-            typeof c.sfi === 'number' ? Math.max(65, Math.min(250, c.sfi)) : sharedPropagation.sfi;
+            typeof c.sfi === 'number' && Number.isFinite(c.sfi)
+              ? Math.max(65, Math.min(250, c.sfi))
+              : sharedPropagation.sfi;
           sharedPropagation = {
             sfi: nextSfi,
             ssn:
               typeof c.ssn === 'number' && Number.isFinite(c.ssn)
                 ? Math.round(Math.max(0, Math.min(260, c.ssn)))
                 : ssnFromSfi(nextSfi),
-            kIndex: typeof c.kIndex === 'number' ? Math.max(0, Math.min(9, c.kIndex)) : sharedPropagation.kIndex,
-            aIndex: typeof c.aIndex === 'number' ? Math.max(0, Math.min(400, c.aIndex)) : sharedPropagation.aIndex,
+            kIndex:
+              typeof c.kIndex === 'number' && Number.isFinite(c.kIndex)
+                ? Math.max(0, Math.min(9, c.kIndex))
+                : sharedPropagation.kIndex,
+            aIndex:
+              typeof c.aIndex === 'number' && Number.isFinite(c.aIndex)
+                ? Math.max(0, Math.min(400, c.aIndex))
+                : sharedPropagation.aIndex,
             auroraActive: typeof c.auroraActive === 'boolean' ? c.auroraActive : sharedPropagation.auroraActive,
             sporadicE: typeof c.sporadicE === 'boolean' ? c.sporadicE : sharedPropagation.sporadicE,
             greylineBoost: typeof c.greylineBoost === 'boolean' ? c.greylineBoost : sharedPropagation.greylineBoost,
-            utcHour: typeof c.utcHour === 'number' ? Math.max(0, Math.min(23.9, c.utcHour)) : sharedPropagation.utcHour,
+            utcHour:
+              typeof c.utcHour === 'number' && Number.isFinite(c.utcHour)
+                ? Number(Math.max(0, Math.min(23.99, c.utcHour)).toFixed(2))
+                : sharedPropagation.utcHour,
             presetName: typeof c.presetName === 'string' ? c.presetName.slice(0, 32) : 'Custom',
             lastUpdatedUtc: `${new Date(nowMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`,
             nextUpdateUtc: getNextTopOfHourUtcLabel(nowMs),
             sourceLabel: 'Operator Override',
-            timestampMs: nowMs,
+            timestampMs:
+              typeof c.timestampMs === 'number' && Number.isFinite(c.timestampMs)
+                ? c.timestampMs
+                : nowMs,
+            dr2wDataset: undefined,
           };
-          broadcastPropagation();
+          broadcastPropagation({
+            originClientId: clientId,
+            clientSeq: typeof msg.clientSeq === 'number' ? msg.clientSeq : undefined,
+          });
         }
       }
     });
@@ -1438,7 +1837,7 @@ async function startServer() {
     });
   });
 
-  // Initial NOAA SWPC + VOACAP propagation sync + UTC top-of-hour global auto-update scheduler
+  // Initial live DR2W (dr2w.de) propagation sync + UTC top-of-hour global auto-update scheduler
   void refreshHourlyPropagation();
   const scheduleNextHourlyPropagation = () => {
     const delayMs = getMsUntilNextUtcHour(Date.now()) + 1000;
@@ -1451,20 +1850,61 @@ async function startServer() {
   };
   scheduleNextHourlyPropagation();
 
-  // Drift/sleep-proof 60s watchdog ensures hourly propagation never misses a UTC hour boundary
+  // Drift/sleep-proof 60s watchdog ensures hourly propagation & regular ARRL News bulletins never miss a cycle
   const hourlyWatchdog = setInterval(() => {
     const nowMs = Date.now();
     const currentBucket = Math.floor(nowMs / 3_600_000);
     if (lastPropagationSyncedBucket !== currentBucket || isPropagationSnapshotStale(sharedPropagation, nowMs)) {
       void refreshHourlyPropagation();
+    } else {
+      const syncedClock = syncLivePropagationClock(sharedPropagation, nowMs);
+      if (syncedClock !== sharedPropagation) {
+        sharedPropagation = syncedClock;
+        broadcastPropagation();
+      }
+      if (shouldPollArrlNews(sharedPropagation, nowMs)) {
+        void syncArrlNewsBulletin(true);
+      }
     }
   }, 60_000);
   hourlyWatchdog.unref?.();
+
+  // Regular ARRL News RSS (5-minute poll) + 30-minute UTC edition auto-update scheduler & boot pre-warm
+  void syncArrlNewsBulletin(true);
+  // Pre-warm 40m dual-voice (male & female) ham radio QSO topics so 7.185 MHz LSB is always ready on air
+  void prewarmHam40mQso(sharedPropagation);
+  const scheduleNextArrlNewsUpdate = () => {
+    const delayMs = getMsUntilNextArrlNewsUpdate(Date.now()) + 1500;
+    const timer = setTimeout(() => {
+      void syncArrlNewsBulletin(true).finally(() => {
+        scheduleNextArrlNewsUpdate();
+      });
+    }, delayMs);
+    timer.unref?.();
+  };
+  scheduleNextArrlNewsUpdate();
 
   const clusterPruneTimer = setInterval(() => {
     pruneServerClusterSpots();
   }, 15_000);
   clusterPruneTimer.unref?.();
+
+  // Initialize Roaming AI HF Operator on an open DR2W band and roam automatically when idle
+  const initialRoaming = getCurrentRoamingAiState(sharedPropagation);
+  upsertRoamingAiClusterSpot(buildRoamingAiClusterSpot(initialRoaming));
+  void prewarmRoamingAiCqAudio(sharedPropagation);
+  const roamingAiTimer = setInterval(() => {
+    const current = getCurrentRoamingAiState(sharedPropagation);
+    if (Date.now() >= current.nextRoamAtMs) {
+      const next = roamToNextBand(sharedPropagation, { force: false });
+      if (next.roamed) {
+        upsertRoamingAiClusterSpot(next.spot);
+        broadcastRoamingAiState();
+        void prewarmRoamingAiCqAudio(sharedPropagation);
+      }
+    }
+  }, 30_000);
+  roamingAiTimer.unref?.();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Aurora 100W SDR server listening on http://localhost:${PORT}`);

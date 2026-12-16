@@ -1,23 +1,31 @@
 import React, { useMemo } from 'react';
 import { Globe2, RefreshCw } from 'lucide-react';
-import { WORLD_CONTINENT_POLYGONS } from '../radio/azimuthalMap';
+import {
+  buildWorldMapBeamPaths,
+  getWorldMapBeamEndpoint,
+  WORLD_CONTINENT_POLYGONS,
+} from '../radio/azimuthalMap';
 import {
   computeGreyLineTerminator,
   evaluateAllWorldRegions,
+  evaluateBandCondition,
   evaluateVoacapCoverageFromQth,
-  evaluateVoacapPath,
+  getAntennaSpec,
+  getDr2wBandStyle,
   getSubsolarPoint,
-  maidenheadFromLatLon,
   PropagationRating,
   ssnFromSfi,
 } from '../radio/physics';
-import { BandId, PropagationConditions, QthLocation } from '../types/radio';
+import { AntennaId, BandId, PropagationConditions, QthLocation } from '../types/radio';
 
 interface PropagationWorldMapProps {
   band: BandId;
   propagation: PropagationConditions;
   qth: QthLocation;
   txPowerW?: number;
+  antennaId?: AntennaId;
+  rotorHeadingDeg?: number;
+  currentSwr?: number;
   variant?: 'compact' | 'expanded';
   onOpenPropagation?: () => void;
   onOpenExpandedMap?: () => void;
@@ -25,41 +33,8 @@ interface PropagationWorldMapProps {
   isRefreshingHourly?: boolean;
 }
 
-const RATING_COLORS: Record<PropagationRating, { fill: string; label: string; dotClass: string; badgeClass: string }> = {
-  Excellent: {
-    fill: '#10b981',
-    label: 'Exc',
-    dotClass: 'bg-emerald-500',
-    badgeClass: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10',
-  },
-  Good: {
-    fill: '#0ea5e9',
-    label: 'Good',
-    dotClass: 'bg-sky-500',
-    badgeClass: 'text-sky-300 border-sky-500/40 bg-sky-500/10',
-  },
-  Fair: {
-    fill: '#f59e0b',
-    label: 'Fair',
-    dotClass: 'bg-amber-500',
-    badgeClass: 'text-amber-300 border-amber-500/40 bg-amber-500/10',
-  },
-  Poor: {
-    fill: '#f43f5e',
-    label: 'Poor',
-    dotClass: 'bg-rose-500',
-    badgeClass: 'text-rose-300 border-rose-500/40 bg-rose-500/10',
-  },
-  Aurora: {
-    fill: '#a855f7',
-    label: 'Aur',
-    dotClass: 'bg-purple-500',
-    badgeClass: 'text-purple-300 border-purple-500/40 bg-purple-500/10',
-  },
-};
-
-const LON_COLS = 36; // 10° global grid
-const LAT_ROWS = 18; // 10° global grid
+const LON_COLS = 36; // 10° global DR2W/VOACAPL grid
+const LAT_ROWS = 18; // 10° global DR2W/VOACAPL grid
 
 function buildContinentEquirectPaths(): string[] {
   return WORLD_CONTINENT_POLYGONS.map((poly) => {
@@ -82,6 +57,9 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
   propagation,
   qth,
   txPowerW = 100,
+  antennaId,
+  rotorHeadingDeg = 0,
+  currentSwr,
   variant = 'compact',
   onOpenPropagation,
   onOpenExpandedMap,
@@ -105,28 +83,38 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
       fotMhz: number;
       lufMhz: number;
       snrDb: number;
+      dr2wSnrDb: number;
+      dr2wSUnit: string;
+      dr2wModeHint: string;
       takeoffAngleDeg: number;
       reliabilityPct: number;
       modeLabel: string;
     }> = [];
 
+    const antennaOpts = antennaId
+      ? { antennaId, rotorHeadingDeg, swr: currentSwr }
+      : undefined;
+
     for (let r = 0; r < LAT_ROWS; r++) {
       const lat = 90 - (r + 0.5) * (180 / LAT_ROWS);
       for (let c = 0; c < LON_COLS; c++) {
         const lon = -180 + (c + 0.5) * (360 / LON_COLS);
-        const ev = evaluateVoacapCoverageFromQth(qth, lat, lon, band, propagation, txPowerW);
+        const ev = evaluateVoacapCoverageFromQth(qth, lat, lon, band, propagation, txPowerW, antennaOpts);
         items.push({
           key: `${r}-${c}`,
           x: c * cellW,
           y: r * cellH,
           w: cellW + 0.35,
           h: cellH + 0.35,
-          fill: RATING_COLORS[ev.rating].fill,
+          fill: ev.dr2wColor,
           rating: ev.rating,
           mufMhz: ev.mufMhz,
           fotMhz: ev.fotMhz,
           lufMhz: ev.lufMhz,
           snrDb: ev.snrDb,
+          dr2wSnrDb: ev.dr2wSnrDb,
+          dr2wSUnit: ev.dr2wSUnit,
+          dr2wModeHint: ev.dr2wModeHint,
           takeoffAngleDeg: ev.takeoffAngleDeg,
           reliabilityPct: ev.reliabilityPct,
           modeLabel: ev.modeLabel,
@@ -134,32 +122,62 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
       }
     }
     return items;
-  }, [band, propagation, qth, txPowerW]);
+  }, [band, propagation, qth, txPowerW, antennaId, rotorHeadingDeg, currentSwr]);
 
   const worldRegions = useMemo(() => {
     if (variant !== 'expanded') return [];
+    const antennaOpts = antennaId
+      ? { antennaId, rotorHeadingDeg, swr: currentSwr }
+      : undefined;
     return evaluateAllWorldRegions(propagation).map((reg) => {
-      const path = evaluateVoacapPath({
-        bandId: band,
-        txQth: qth,
-        rxQth: { lat: reg.lat, lon: reg.lon, grid: maidenheadFromLatLon(reg.lat, reg.lon) },
-        powerW: txPowerW,
-        conditions: propagation,
-      });
+      const ev = evaluateVoacapCoverageFromQth(
+        qth,
+        reg.lat,
+        reg.lon,
+        band,
+        propagation,
+        txPowerW,
+        antennaOpts
+      );
       return {
         ...reg,
-        voacapRating: path.rating,
-        reliabilityPct: path.reliabilityPct,
-        circuitOpen: path.circuitOpen,
-        pathMufMhz: path.mufMhz,
-        pathFotMhz: path.fotMhz,
-        pathLufMhz: path.lufMhz,
-        snrDb: path.snrDb,
-        takeoffAngleDeg: path.takeoffAngleDeg,
-        modeLabel: path.modeLabel,
+        voacapRating: ev.rating,
+        reliabilityPct: ev.reliabilityPct,
+        circuitOpen: ev.circuitOpen,
+        pathMufMhz: ev.mufMhz,
+        pathFotMhz: ev.fotMhz,
+        pathLufMhz: ev.lufMhz,
+        snrDb: ev.snrDb,
+        dr2wSnrDb: ev.dr2wSnrDb,
+        dr2wSUnit: ev.dr2wSUnit,
+        dr2wModeHint: ev.dr2wModeHint,
+        takeoffAngleDeg: ev.takeoffAngleDeg,
+        modeLabel: ev.modeLabel,
       };
     });
-  }, [variant, propagation, band, qth, txPowerW]);
+  }, [variant, propagation, band, qth, txPowerW, antennaId, rotorHeadingDeg, currentSwr]);
+
+  const bandCond = useMemo(
+    () =>
+      evaluateBandCondition(band, propagation, qth, {
+        powerW: txPowerW,
+        antennaId,
+        rotorHeadingDeg,
+        swr: currentSwr,
+      }),
+    [band, propagation, qth, txPowerW, antennaId, rotorHeadingDeg, currentSwr]
+  );
+  const bandDr2wStyle = getDr2wBandStyle(bandCond.dr2wSnrDb, bandCond.rating);
+
+  const activeAntenna = antennaId ? getAntennaSpec(antennaId) : null;
+  const beamPaths = useMemo(
+    () => (activeAntenna?.isRotatable ? buildWorldMapBeamPaths(qth, rotorHeadingDeg, 105) : []),
+    [activeAntenna?.isRotatable, qth, rotorHeadingDeg]
+  );
+  const beamTip = useMemo(
+    () => (activeAntenna?.isRotatable ? getWorldMapBeamEndpoint(qth, rotorHeadingDeg, 105) : null),
+    [activeAntenna?.isRotatable, qth, rotorHeadingDeg]
+  );
 
   const subsolarPt = useMemo(() => {
     const pt = getSubsolarPoint(propagation.utcHour, propagation.timestampMs);
@@ -183,34 +201,38 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
     ? propagation.nextUpdateUtc.slice(11, 16) + 'Z'
     : `${String((Math.floor(propagation.utcHour) + 1) % 24).padStart(2, '0')}:00Z`;
 
-  const renderMapSvg = (className: string) => (
+  const renderMapSvg = (className: string, fillContainer = false) => {
+    const markerRxScale = fillContainer ? 0.56 : 1;
+    const strokeEffect = fillContainer ? 'non-scaling-stroke' : undefined;
+    return (
     <svg
-      viewBox="0 0 360 180"
+      viewBox={fillContainer ? '0 10 360 156' : '0 0 360 180'}
+      preserveAspectRatio={fillContainer ? 'none' : 'xMidYMid meet'}
+      data-testid={fillContainer ? 'propmap-main-svg' : 'propmap-compact-svg'}
       className={className}
       role="img"
       aria-label={`Global hourly HF propagation map for ${band}`}
     >
       <rect x={0} y={0} width={360} height={180} fill="#040912" />
-      {/* Hourly Color Propagation Grid (10° global cells) */}
-      {cells.map((cell) => (
-        <rect
-          key={cell.key}
-          x={cell.x}
-          y={cell.y}
-          width={cell.w}
-          height={cell.h}
-          fill={cell.fill}
-          fillOpacity={0.5}
-        >
-          <title>
-            {`VOACAP ${cell.rating} (${cell.reliabilityPct}% REL) · MUF ${cell.mufMhz} / FOT ${cell.fotMhz} / LUF ${cell.lufMhz} MHz · SNR ${cell.snrDb} dB · TOA ${cell.takeoffAngleDeg}° · ${cell.modeLabel}`}
-          </title>
-        </rect>
-      ))}
+      {/* DR2W DX Propagation (VOACAPL) Thermal SNR Grid (10° global cells) */}
+      <g data-testid="propmap-propagation-overlay" data-active-band={band}>
+        {cells.map((cell) => (
+          <rect
+            key={cell.key}
+            x={cell.x}
+            y={cell.y}
+            width={cell.w}
+            height={cell.h}
+            fill={cell.fill}
+            fillOpacity={0.62}
+            data-dr2w-snr-db={cell.dr2wSnrDb}
+          />
+        ))}
+      </g>
 
       {/* Subtle Equator & Prime Meridian */}
-      <line x1={0} y1={90} x2={360} y2={90} stroke="#ffffff" strokeOpacity={0.14} strokeDasharray="3 3" />
-      <line x1={180} y1={0} x2={180} y2={180} stroke="#ffffff" strokeOpacity={0.1} strokeDasharray="3 3" />
+      <line x1={0} y1={90} x2={360} y2={90} stroke="#ffffff" strokeOpacity={0.14} strokeDasharray="3 3" vectorEffect={strokeEffect} />
+      <line x1={180} y1={0} x2={180} y2={180} stroke="#ffffff" strokeOpacity={0.1} strokeDasharray="3 3" vectorEffect={strokeEffect} />
 
       {/* Continents Overlay */}
       {CONTINENT_EQUIRECT_PATHS.map((d, idx) => (
@@ -220,9 +242,10 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
           fill="#0b1524"
           fillOpacity={0.55}
           stroke="#e2e8f0"
-          strokeOpacity={0.55}
-          strokeWidth={0.85}
+          strokeOpacity={0.58}
+          strokeWidth={fillContainer ? 1 : 0.85}
           strokeLinejoin="round"
+          vectorEffect={strokeEffect}
         />
       ))}
 
@@ -238,8 +261,9 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
         fill="none"
         stroke="#fbbf24"
         strokeOpacity={0.32}
-        strokeWidth={3.2}
+        strokeWidth={fillContainer ? 3.5 : 3.2}
         strokeLinecap="round"
+        vectorEffect={strokeEffect}
         pointerEvents="none"
       />
       <path
@@ -248,26 +272,62 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
         fill="none"
         stroke="#f59e0b"
         strokeOpacity={0.95}
-        strokeWidth={1.25}
+        strokeWidth={fillContainer ? 1.5 : 1.25}
         strokeLinecap="round"
+        vectorEffect={strokeEffect}
         pointerEvents="none"
       />
 
       {/* Solar Noon Subsolar Point */}
-      <circle
+      <ellipse
         cx={subsolarPt.x}
         cy={subsolarPt.y}
-        r={4.5}
+        rx={4.5 * markerRxScale}
+        ry={4.5}
         fill="#facc15"
         fillOpacity={0.9}
         stroke="#040912"
         strokeWidth={1}
+        vectorEffect={strokeEffect}
       />
 
+      {/* Active Great-Circle Beam Heading Path */}
+      {beamPaths.length > 0 && beamTip && (
+        <g data-testid="propmap-beam-line" pointerEvents="none">
+          {beamPaths.map((d, idx) => (
+            <React.Fragment key={`propmap-beam-${idx}`}>
+              <path
+                d={d}
+                fill="none"
+                stroke="#040912"
+                strokeWidth={fillContainer ? 3.6 : 3.2}
+                strokeOpacity="0.8"
+                strokeLinecap="round"
+                vectorEffect={strokeEffect}
+              />
+              <path
+                d={d}
+                fill="none"
+                stroke="#7dd3fc"
+                strokeWidth={fillContainer ? 1.8 : 1.6}
+                strokeDasharray="5 3"
+                strokeLinecap="round"
+                opacity="0.95"
+                vectorEffect={strokeEffect}
+              />
+            </React.Fragment>
+          ))}
+          <ellipse cx={beamTip.x} cy={beamTip.y} rx={3.6 * markerRxScale} ry={3.6} fill="rgba(125, 211, 252, 0.28)" />
+          <ellipse cx={beamTip.x} cy={beamTip.y} rx={2 * markerRxScale} ry={2} fill="#bae6fd" stroke="#040912" strokeWidth={0.8} vectorEffect={strokeEffect} />
+        </g>
+      )}
+
       {/* Operator QTH Marker */}
-      <circle cx={qthX} cy={qthY} r={4} fill="#38bdf8" stroke="#ffffff" strokeWidth={1.2} />
+      <ellipse cx={qthX} cy={qthY} rx={6 * markerRxScale} ry={6} fill="rgba(34, 197, 94, 0.28)" pointerEvents="none" />
+      <ellipse cx={qthX} cy={qthY} rx={3.5 * markerRxScale} ry={3.5} fill="#22c55e" stroke="#ecfdf5" strokeWidth={1.1} vectorEffect={strokeEffect} pointerEvents="none" />
     </svg>
-  );
+    );
+  };
 
   if (variant === 'expanded') {
     return (
@@ -276,15 +336,16 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
           <div className="flex items-center gap-1.5 min-w-0">
             <Globe2 className="w-3.5 h-3.5 text-sky-400 shrink-0" aria-hidden="true" />
             <span className="font-display font-semibold uppercase tracking-wider text-slate-200 truncate">
-              VOACAP Prop · {band} from {qth.grid}
+              DR2W DX Prop · {band} ({bandDr2wStyle.snrLabel} · {bandCond.rating}) from {qth.grid}
             </span>
             <span className="px-1.5 py-0.5 rounded border border-sky-400/40 bg-sky-500/10 font-mono-tabular text-[9.5px] text-sky-300 shrink-0">
-              SFI {propagation.sfi} · SSN {effectiveSsn} · K{propagation.kIndex} · 1h
+              SFI {propagation.sfi} · SSN {effectiveSsn} · K{propagation.kIndex}
+              {activeAntenna ? ` · ${activeAntenna.shortName}${activeAntenna.isRotatable ? ` ${rotorHeadingDeg}°` : ''}` : ''}
             </span>
           </div>
 
           <div className="flex items-center gap-1.5 font-mono-tabular text-[9.5px] text-slate-400 shrink-0">
-            <span title={`Updated ${propagation.lastUpdatedUtc ?? updatedTimeShort} · Next update ${propagation.nextUpdateUtc ?? nextTimeShort}`}>
+            <span>
               {updatedTimeShort} → {nextTimeShort}
             </span>
             {onRefreshHourly && (
@@ -294,7 +355,6 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
                 disabled={isRefreshingHourly}
                 data-testid="propmap-refresh-btn"
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-sky-300 cursor-pointer disabled:opacity-50"
-                title="Refresh worldwide VOACAP hourly propagation conditions now"
               >
                 <RefreshCw className={`w-2.5 h-2.5 ${isRefreshingHourly ? 'animate-spin' : ''}`} aria-hidden="true" />
                 <span>Sync</span>
@@ -312,54 +372,65 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 min-h-[86px] rounded border border-[#1c2c40] bg-[#040912] overflow-hidden flex items-center justify-center p-0.5">
-          {renderMapSvg('w-full h-full max-h-[112px] object-contain rounded')}
+        <div
+          data-testid="propmap-canvas-frame"
+          className="relative flex-1 min-h-[132px] w-full rounded border border-[#1c2c40] bg-[#040912] overflow-hidden"
+        >
+          {renderMapSvg('absolute inset-0 w-full h-full block', true)}
         </div>
 
-        {/* Whole-World VOACAP Circuit Summary Strip from Operator's QTH */}
+        {/* Whole-World DR2W DX Circuit Summary Strip from Operator's QTH */}
         <div
-          className="grid grid-cols-7 gap-1"
+          className="grid grid-cols-7 gap-1.5"
           data-testid="world-regions-strip"
-          aria-label={`VOACAP hourly circuit propagation from ${qth.grid} on ${band}`}
+          aria-label={`DR2W DX hourly circuit propagation from ${qth.grid} on ${band}`}
         >
           {worldRegions.map((reg) => {
             const rating = reg.voacapRating;
-            const style = RATING_COLORS[rating];
+            const style = getDr2wBandStyle(reg.dr2wSnrDb, rating);
             return (
               <div
                 key={reg.id}
-                className={`rounded border px-1 py-0.5 text-center leading-tight ${style.badgeClass}`}
-                title={`${qth.grid} → ${reg.name} (${band} @ ${Math.round(txPowerW)}W): VOACAP ${rating} · ${reg.reliabilityPct}% REL · MUF ${reg.pathMufMhz} / FOT ${reg.pathFotMhz} / LUF ${reg.pathLufMhz} MHz · SNR ${reg.snrDb} dB · TOA ${reg.takeoffAngleDeg}° (${reg.modeLabel})`}
+                data-region-id={reg.id}
+                data-dr2w-snr-db={reg.dr2wSnrDb}
+                className={`rounded-md border px-1.5 py-1.5 min-h-[52px] flex flex-col items-center justify-center gap-0.5 text-center leading-tight ${style.badge}`}
               >
-                <div className="text-[8.5px] font-display font-semibold text-slate-100 truncate">
+                <div className="text-[10px] font-display font-semibold text-slate-100 truncate w-full">
                   {reg.shortName}
                 </div>
-                <div className="text-[8.5px] font-mono-tabular font-bold">
-                  {style.label} {reg.reliabilityPct}%
+                <div className="text-[10.5px] font-mono-tabular font-bold whitespace-nowrap">
+                  {style.snrLabel} {reg.dr2wSUnit !== 'AUR' ? reg.dr2wSUnit : ''}
                 </div>
-                <div className="text-[7.5px] font-mono-tabular opacity-80">
-                  MUF {reg.pathMufMhz}
+                <div className="text-[8.5px] font-mono-tabular opacity-85 whitespace-nowrap">
+                  MUF {reg.pathMufMhz} · {reg.reliabilityPct}%
                 </div>
               </div>
             );
           })}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px] font-mono-tabular">
-          <div className="flex flex-wrap items-center gap-2">
-            {(Object.keys(RATING_COLORS) as PropagationRating[]).map((key) => (
-              <span key={key} className="flex items-center gap-1 text-slate-300">
-                <span className={`w-2 h-2 rounded-xs ${RATING_COLORS[key].dotClass}`} aria-hidden="true" />
-                <span>{key}</span>
-              </span>
-            ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[9px] font-mono-tabular">
+          <div className="flex flex-wrap items-center gap-2" data-testid="propmap-dr2w-legend">
+            <span className="text-slate-300 font-semibold">DR2W SNR:</span>
+            <div className="flex items-center gap-1">
+              <span className="text-blue-300">0dB</span>
+              <span
+                className="w-28 h-2 rounded-full border border-white/15 bg-[linear-gradient(90deg,#0b1d6e_0%,#1d4ed8_19%,#06b6d4_35%,#22c55e_50%,#eab308_65%,#f97316_79%,#ef4444_90%,#991b1b_100%)] inline-block"
+                aria-hidden="true"
+              />
+              <span className="text-red-300">50+dB</span>
+            </div>
+            <span className="flex items-center gap-1 text-purple-300">
+              <span className="w-2 h-2 rounded-xs bg-purple-600" aria-hidden="true" />
+              <span>Aurora</span>
+            </span>
             <span className="flex items-center gap-1 text-amber-300">
               <span className="w-3 h-[2px] bg-amber-400 inline-block rounded-full" aria-hidden="true" />
               <span>Grey Line</span>
             </span>
           </div>
           <span className="text-slate-400">
-            VOACAP QTH {qth.grid} ({qth.lat.toFixed(1)}, {qth.lon.toFixed(1)}) · {propagation.sourceLabel ?? 'Hourly'}
+            DR2W (VOACAPL) QTH {qth.grid} ({qth.lat.toFixed(1)}, {qth.lon.toFixed(1)}) · {propagation.sourceLabel ?? 'Hourly'}
           </span>
         </div>
       </div>
@@ -377,26 +448,24 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
             type="button"
             onClick={onOpenExpandedMap ?? onOpenPropagation}
             className="flex items-center gap-1 text-[10px] font-display font-semibold tracking-wider uppercase text-slate-200 hover:text-sky-300 cursor-pointer truncate"
-            title="Open full global propagation map"
           >
             <Globe2 className="w-3 h-3 text-sky-400 shrink-0" aria-hidden="true" />
-            <span className="truncate">Global Prop · {band}</span>
+            <span className="truncate">DR2W Prop · {band} {bandDr2wStyle.snrLabel}</span>
           </button>
           <span
             className="font-mono-tabular text-[9.5px] text-sky-300 shrink-0"
-            title={`Auto-updated hourly (${propagation.lastUpdatedUtc ?? updatedTimeShort} · Next ${nextTimeShort})`}
           >
-            {updatedTimeShort} · 1h Global
+            {updatedTimeShort} · 1h DR2W
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] font-mono-tabular text-slate-300">
-          {(Object.keys(RATING_COLORS) as PropagationRating[]).map((key) => (
-            <span key={key} className="flex items-center gap-0.5">
-              <span className={`w-1.5 h-1.5 rounded-xs ${RATING_COLORS[key].dotClass}`} aria-hidden="true" />
-              <span>{RATING_COLORS[key].label}</span>
-            </span>
-          ))}
+        <div className="flex items-center gap-1.5 text-[8.5px] font-mono-tabular text-slate-300">
+          <span className="text-blue-300">0dB</span>
+          <span
+            className="flex-1 h-1.5 rounded-full border border-white/15 bg-[linear-gradient(90deg,#0b1d6e_0%,#1d4ed8_19%,#06b6d4_35%,#22c55e_50%,#eab308_65%,#f97316_79%,#ef4444_90%,#991b1b_100%)]"
+            aria-hidden="true"
+          />
+          <span className="text-red-300">50+dB</span>
         </div>
       </div>
 
@@ -404,8 +473,7 @@ export const PropagationWorldMap: React.FC<PropagationWorldMapProps> = ({
         type="button"
         onClick={onOpenExpandedMap ?? onOpenPropagation}
         className="shrink-0 rounded border border-[#1d2e43] bg-[#040912] hover:border-sky-400/70 transition-colors cursor-pointer overflow-hidden"
-        title="Click to inspect full color-coded global propagation map"
-        aria-label="Open expanded Global Propagation Map"
+        aria-label="Open expanded DR2W Global Propagation Map"
       >
         {renderMapSvg('w-[122px] h-[61px] block')}
       </button>

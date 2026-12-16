@@ -310,7 +310,6 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
                 ? 'bg-amber-500/25 border-amber-400 text-amber-200'
                 : 'bg-[#0a1019] border-[#24364d] text-slate-300'
             }`}
-            title="Reverse Mark/Space FSK polarity"
           >
             REV
           </button>
@@ -326,7 +325,6 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
                 ? 'bg-sky-500/25 border-sky-400 text-sky-200'
                 : 'bg-[#0a1019] border-[#24364d] text-slate-300'
             }`}
-            title="Convert Romaji draft to Katakana & toggle Kana shift"
           >
             <Languages className="w-2.5 h-2.5" />
             <span>カナ</span>
@@ -338,7 +336,6 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
             disabled={!isPoweredOn}
             onClick={() => onTuneToFrequency(stdJttyHz, 'RTTY')}
             className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-sky-300 cursor-pointer disabled:opacity-40"
-            title={`QSY to standard ${band} JTTY sub-band`}
           >
             <Radio className="w-2.5 h-2.5" />
             <span>QSY {(stdJttyHz / 1_000_000).toFixed(3)}</span>
@@ -350,7 +347,6 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
             disabled={!isPoweredOn}
             onClick={handleLoopbackTest}
             className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500 hover:text-slate-950 text-emerald-200 cursor-pointer disabled:opacity-40"
-            title="Synthesize 6-unit JIS/Katakana FSK audio and run Goertzel loopback decoder"
           >
             <FlaskConical className="w-2.5 h-2.5" />
             <span>Loopback</span>
@@ -440,7 +436,6 @@ export const JttyModule: React.FC<JttyModuleProps> = ({
               disabled={!isPoweredOn}
               onClick={() => onLogQso(dxCall.trim(), 'RTTY')}
               className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40"
-              title="Log JTTY contact to station logbook"
             >
               <BookPlus className="w-2.5 h-2.5" />
               <span>+Log QSO</span>

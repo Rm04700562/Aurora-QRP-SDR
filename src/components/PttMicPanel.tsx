@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Mic, MicOff } from 'lucide-react';
 import { getDisplayModeLabel } from '../radio/modeControls';
 import { getMicBadgeVisual } from '../radio/pttController';
@@ -11,7 +11,9 @@ interface PttMicPanelProps {
   isPoweredOn: boolean;
   micEnabled: boolean;
   micLevelDb: number;
+  rxNoiseLevelDb?: number;
   isTransmitting: boolean;
+  isDigitalTxActive?: boolean;
   pttHeld: boolean;
   pttLatched: boolean;
   onStartPtt: () => void;
@@ -20,6 +22,7 @@ interface PttMicPanelProps {
 }
 
 const DIGITAL_TONE_MODES: RadioMode[] = ['CW', 'RTTY', 'SSTV', 'FT8', 'DIGITAL'];
+const VU_SEGMENT_COUNT = 16;
 
 export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   mode,
@@ -27,7 +30,9 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   isPoweredOn,
   micEnabled,
   micLevelDb,
+  rxNoiseLevelDb = -55,
   isTransmitting,
+  isDigitalTxActive = false,
   pttHeld,
   pttLatched,
   onStartPtt,
@@ -35,11 +40,31 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
   onTogglePttLatch,
 }) => {
   const displayModeLabel = getDisplayModeLabel(mode, activeModuleTab);
-  // Map -55..0 dB to 0..12 segments
-  const normLevel = Math.max(0, Math.min(1, (micLevelDb + 55) / 55));
-  const activeSegments = Math.round(normLevel * 12);
-  const isDigitalToneMode = DIGITAL_TONE_MODES.includes(mode);
+  const isShowingIdleNoise = isPoweredOn && !isTransmitting;
+  const displayLevelDb = !isPoweredOn ? -55 : isTransmitting ? micLevelDb : rxNoiseLevelDb;
+  // Map -55..0 dB to 0..16 segments
+  const normLevel = Math.max(0, Math.min(1, (displayLevelDb + 55) / 55));
+  const activeSegments = Math.round(normLevel * VU_SEGMENT_COUNT);
+  const isDigitalToneMode = isDigitalTxActive || DIGITAL_TONE_MODES.includes(mode);
   const badge = getMicBadgeVisual(isPoweredOn, isTransmitting, micEnabled, mode);
+
+  // Smooth peak-hold segment during TX so voice syllables and CW/FSK bursts stand out clearly
+  const [peakSegment, setPeakSegment] = useState(0);
+  useEffect(() => {
+    if (!isPoweredOn || !isTransmitting) {
+      setPeakSegment(0);
+      return;
+    }
+    setPeakSegment((prev) => Math.max(prev, activeSegments));
+  }, [isPoweredOn, isTransmitting, activeSegments]);
+
+  useEffect(() => {
+    if (!isPoweredOn || !isTransmitting) return;
+    const id = window.setInterval(() => {
+      setPeakSegment((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 220);
+    return () => window.clearInterval(id);
+  }, [isPoweredOn, isTransmitting]);
 
   const handlePttPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (!isPoweredOn) return;
@@ -99,15 +124,6 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
         <span
           data-testid="mic-status-badge"
           data-mic-active={badge.isMicLive ? 'true' : 'false'}
-          title={
-            pttLatched
-              ? 'PTT latched TX — click Latch or PTT to return to RX'
-              : badge.isMicLive
-              ? 'Microphone live and transmitting (release PTT to stop immediately)'
-              : badge.isTx
-              ? `Transmitting ${displayModeLabel} signal (microphone inactive)`
-              : 'Microphone inactive in RX — press and hold PTT or toggle Latch to transmit'
-          }
           className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-mono-tabular border whitespace-nowrap shrink-0 ${
             badge.isMicLive
               ? 'bg-rose-500/20 border-rose-400 text-rose-200 shadow-[0_0_10px_rgba(244,63,94,0.3)]'
@@ -125,64 +141,93 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
         </span>
       </div>
 
-      {/* Middle: Segmented LED VU Bar + dB readout */}
-      <div className="flex items-center gap-2 flex-1 min-w-[140px]">
+      {/* Middle: Compact 16-segment VU Bar (short Idle RX white noise / bold Voice PTT & Digital TX) + dB readout */}
+      <div className="flex items-center justify-center gap-2 flex-1 min-w-[140px]">
         <div
-          className={`flex items-center gap-0.5 flex-1 rounded px-1 py-1 border transition-colors ${
-            isPoweredOn
-              ? 'bg-[#bae6fd]/18 border-sky-300/45 shadow-[inset_0_0_10px_rgba(125,211,252,0.28),0_0_8px_rgba(56,189,248,0.16)]'
-              : 'bg-[#0b121c] border-[#1f2e42]'
+          className={`flex items-center gap-[2px] flex-1 max-w-[235px] rounded px-1.5 py-1 border transition-colors ${
+            !isPoweredOn
+              ? 'bg-[#0b121c] border-[#1f2e42]'
+              : isTransmitting
+              ? isDigitalToneMode
+                ? 'bg-[#bae6fd]/26 border-emerald-300/75 shadow-[inset_0_0_12px_rgba(125,211,252,0.34),0_0_10px_rgba(52,211,153,0.28)]'
+                : 'bg-[#bae6fd]/26 border-sky-300/80 shadow-[inset_0_0_12px_rgba(125,211,252,0.38),0_0_10px_rgba(56,189,248,0.28)]'
+              : 'bg-[#bae6fd]/20 border-sky-300/50 shadow-[inset_0_0_10px_rgba(125,211,252,0.28),0_0_8px_rgba(56,189,248,0.16)]'
           }`}
           data-testid="mic-vu-bar"
+          data-meter-source={
+            isShowingIdleNoise ? 'rx-noise' : isDigitalToneMode ? 'tx-digital' : 'tx-mic'
+          }
           data-active-segments={activeSegments}
-          aria-label={`Mic level ${micLevelDb.toFixed(1)} dB`}
+          aria-label={
+            isShowingIdleNoise
+              ? `Idle white noise ${displayLevelDb.toFixed(1)} dB`
+              : isDigitalToneMode
+              ? `${displayModeLabel} TX audio ${displayLevelDb.toFixed(1)} dB`
+              : `PTT mic audio ${displayLevelDb.toFixed(1)} dB`
+          }
         >
-          {Array.from({ length: 12 }).map((_, idx) => {
+          {Array.from({ length: VU_SEGMENT_COUNT }).map((_, idx) => {
             const lit = isPoweredOn && idx < activeSegments;
-            const colorClass = !lit
+            const isPeakHold =
+              isPoweredOn && isTransmitting && !lit && peakSegment > 0 && idx === peakSegment - 1;
+
+            const colorClass = isPeakHold
+              ? idx >= 13
+                ? 'bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.9)]'
+                : idx >= 9
+                ? 'bg-amber-300 shadow-[0_0_6px_rgba(252,211,77,0.85)]'
+                : 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.85)]'
+              : !lit
               ? isPoweredOn
-                ? 'bg-sky-200/20'
+                ? 'bg-[#08192b]/75'
                 : 'bg-[#142030]'
-              : idx >= 10
-              ? 'bg-rose-400 shadow-[0_0_5px_rgba(251,113,133,0.65)]'
-              : idx >= 7
-              ? 'bg-amber-400 shadow-[0_0_5px_rgba(251,191,36,0.6)]'
-              : 'bg-sky-300 shadow-[0_0_6px_rgba(125,211,252,0.75)]';
-            return <span key={idx} className={`h-2 flex-1 rounded-xs ${colorClass}`} />;
+              : isShowingIdleNoise
+              ? idx >= 10
+                ? 'bg-amber-300/90 shadow-[0_0_4px_rgba(252,211,77,0.5)]'
+                : 'bg-sky-200/85 shadow-[0_0_4px_rgba(186,230,253,0.65)]'
+              : isDigitalToneMode
+              ? idx >= 13
+                ? 'bg-rose-500 shadow-[0_0_7px_rgba(244,63,94,0.85)]'
+                : idx >= 9
+                ? 'bg-amber-400 shadow-[0_0_7px_rgba(251,191,36,0.8)]'
+                : 'bg-emerald-400 shadow-[0_0_7px_rgba(52,211,153,0.85)]'
+              : idx >= 13
+              ? 'bg-rose-500 shadow-[0_0_7px_rgba(244,63,94,0.85)]'
+              : idx >= 9
+              ? 'bg-amber-400 shadow-[0_0_7px_rgba(251,191,36,0.8)]'
+              : 'bg-cyan-300 shadow-[0_0_7px_rgba(103,232,249,0.85)]';
+            return (
+              <span
+                key={idx}
+                className={`h-2.5 flex-1 rounded-[2px] transition-colors duration-75 ${colorClass}`}
+              />
+            );
           })}
         </div>
         <span
           data-testid="mic-level-readout"
-          className="text-[10px] text-sky-200 font-mono-tabular whitespace-nowrap shrink-0 w-[52px] text-right"
+          className={`text-[10px] font-mono-tabular whitespace-nowrap shrink-0 w-[52px] text-right font-semibold ${
+            !isPoweredOn
+              ? 'text-slate-500'
+              : isTransmitting
+              ? isDigitalToneMode
+                ? 'text-emerald-300'
+                : 'text-amber-300'
+              : 'text-sky-200'
+          }`}
         >
-          {micLevelDb.toFixed(1)} dB
+          {displayLevelDb.toFixed(1)} dB
         </span>
       </div>
 
-      {/* Right: Hold / Latch controls + PTT button */}
+      {/* Right: Latch control + PTT button */}
       <div className="flex items-center gap-1.5 shrink-0">
-        <span
-          className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-tabular whitespace-nowrap select-none ${
-            !pttLatched
-              ? 'border-sky-400/50 bg-[#0a1019] text-sky-300'
-              : 'border-[#23344a] bg-[#0a1019] text-slate-500'
-          }`}
-          title="Hold-to-Talk: microphone captures only while PTT is pressed and held"
-        >
-          Hold
-        </span>
-
         <button
           type="button"
           disabled={!isPoweredOn}
           onClick={onTogglePttLatch}
           data-testid="ptt-latch-button"
           aria-pressed={pttLatched}
-          title={
-            pttLatched
-              ? 'PTT Latched ON — click to release transmitter back to RX'
-              : 'Latch PTT hands-free TX ON (click again or tap PTT to return to RX)'
-          }
           className={`px-2 py-0.5 rounded border text-[10px] font-display font-bold uppercase tracking-wider transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
             pttLatched
               ? 'bg-amber-500 border-amber-300 text-slate-950 shadow-[0_0_12px_rgba(245,158,11,0.5)]'
@@ -228,11 +273,6 @@ export const PttMicPanel: React.FC<PttMicPanelProps> = ({
               ? 'bg-rose-600 border-rose-300 text-white shadow-[0_0_20px_rgba(244,63,94,0.65)] scale-[0.98] cursor-pointer'
               : 'bg-[#0e1826] border-sky-400/70 text-sky-300 hover:bg-sky-500/15 hover:text-white shadow-[0_0_12px_rgba(34,184,255,0.2)] cursor-pointer'
           }`}
-          title={
-            pttLatched
-              ? 'Click to unlatch PTT and return to RX'
-              : 'Push To Talk (Press and hold mouse button or Spacebar)'
-          }
         >
           {isTransmitting && badge.isMicLive && (
             <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse mr-1.5" aria-hidden="true" />

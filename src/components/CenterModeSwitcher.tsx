@@ -7,6 +7,7 @@ import {
   Globe2,
   Keyboard,
   KeyRound,
+  MessageSquare,
   Radio,
   Send,
   Square,
@@ -27,13 +28,14 @@ import {
   sanitizeFt8DraftInput,
   sanitizeFt8Message,
 } from '../radio/digitalModes';
-import { getDisplayModeLabel } from '../radio/modeControls';
+import { getDisplayModeLabel, TeleprinterVariant } from '../radio/modeControls';
 import {
   hasSendableMorse,
   morseDurationMs,
   sanitizeCwText,
   textToMorse,
 } from '../radio/physics';
+import type { RoamingAiLinkEvaluation } from '../radio/roamingAiLink';
 import {
   BandId,
   DigitalFeedLine,
@@ -44,13 +46,17 @@ import {
   QthLocation,
   RadioMode,
   RemoteStation,
+  RoamingAiQsoMessage,
+  RoamingAiState,
   RttyConfig,
   SignalEvaluation,
   SstvFramePayload,
+  AntennaId,
   SstvModeId,
   WorkspaceModuleTab,
 } from '../types/radio';
 import { WaterfallSignalBurst } from '../radio/waterfall';
+import { AiQsoModule } from './AiQsoModule';
 import { JttyModule } from './JttyModule';
 import { PropagationWorldMap } from './PropagationWorldMap';
 import { RttyModule } from './RttyModule';
@@ -76,6 +82,7 @@ interface CenterModeSwitcherProps {
   filterWidthKhz: number;
   rfGainPct: number;
   noiseFloorDbm: number;
+  rxSignalPeakDbm?: number | null;
   noiseReductionPct?: number;
   noiseBlankerPct?: number;
   notchPct?: number;
@@ -83,6 +90,7 @@ interface CenterModeSwitcherProps {
   isTransmitting: boolean;
   micRms: number;
   mode: RadioMode;
+  teleprinterVariant?: TeleprinterVariant;
   stations: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
   signalBurstsRef?: React.RefObject<WaterfallSignalBurst[]>;
   allGlobalStations: RemoteStation[];
@@ -160,13 +168,37 @@ interface CenterModeSwitcherProps {
   // Global Propagation Map props
   propagation: PropagationConditions;
   txPowerW?: number;
+  antennaId?: AntennaId;
+  antennaName?: string;
+  rotorHeadingDeg?: number;
+  currentSwr?: number;
   onOpenPropagation: () => void;
   onRefreshHourly?: () => void;
   isRefreshingHourly?: boolean;
+
+  // Roaming AI QSO props
+  roamingAi?: RoamingAiState | null;
+  roamingAiEval?: SignalEvaluation | null;
+  roamingAiLink?: RoamingAiLinkEvaluation | null;
+  roamingAiHistory?: RoamingAiQsoMessage[];
+  roamingAiBusy?: boolean;
+  roamingAiSpeaking?: boolean;
+  roamingAiReadyToLog?: boolean;
+  roamingAiLastRst?: string;
+  roamingAiLastNotes?: string;
+  roamingAiError?: string | null;
+  onTuneToRoamingAi?: () => void;
+  onSummonRoamingAiHere?: () => void;
+  onRoamAiNextBand?: () => void;
+  onHearRoamingAiCq?: () => void;
+  onResetRoamingAiQso?: () => void;
+  onSendRoamingAiMessage?: (message: string) => void;
+  onLogRoamingAiQso?: () => void;
 }
 
 const TABS: Array<{ id: WorkspaceModuleTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'waterfall', label: 'Waterfall', icon: Activity },
+  { id: 'aiqso', label: 'AI QSO', icon: MessageSquare },
   { id: 'cw', label: 'CW', icon: KeyRound },
   { id: 'rtty', label: 'RTTY', icon: Terminal },
   { id: 'jtty', label: 'JTTY', icon: Keyboard },
@@ -191,6 +223,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   filterWidthKhz,
   rfGainPct,
   noiseFloorDbm,
+  rxSignalPeakDbm,
   noiseReductionPct,
   noiseBlankerPct,
   notchPct,
@@ -198,6 +231,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   isTransmitting,
   micRms,
   mode,
+  teleprinterVariant,
   stations,
   signalBurstsRef,
   allGlobalStations,
@@ -252,9 +286,30 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   onPostClusterSpot,
   propagation,
   txPowerW = 100,
+  antennaId,
+  antennaName = 'HF Antenna',
+  rotorHeadingDeg,
+  currentSwr,
   onOpenPropagation,
   onRefreshHourly,
   isRefreshingHourly,
+  roamingAi = null,
+  roamingAiEval = null,
+  roamingAiLink = null,
+  roamingAiHistory = [],
+  roamingAiBusy = false,
+  roamingAiSpeaking = false,
+  roamingAiReadyToLog = false,
+  roamingAiLastRst = '',
+  roamingAiLastNotes = '',
+  roamingAiError = null,
+  onTuneToRoamingAi,
+  onSummonRoamingAiHere,
+  onRoamAiNextBand,
+  onHearRoamingAiCq,
+  onResetRoamingAiQso,
+  onSendRoamingAiMessage,
+  onLogRoamingAiQso,
 }) => {
   // FT8 local compose & 15s clock state
   const [ft8DxCall, setFt8DxCall] = useState('');
@@ -348,6 +403,19 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
               >
                 <Icon className="w-2.5 h-2.5" aria-hidden="true" />
                 <span>{t.label}</span>
+                {t.id === 'aiqso' && roamingAi && (
+                  <span
+                    className={`px-1 rounded text-[9px] font-mono-tabular ${
+                      active
+                        ? 'bg-slate-950/20 text-slate-950'
+                        : roamingAiSpeaking
+                        ? 'bg-rose-500/25 text-rose-300 animate-pulse'
+                        : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {roamingAi.station.band}
+                  </span>
+                )}
                 {t.id === 'cluster' && allGlobalStations.length > 0 && (
                   <span
                     className={`px-1 rounded text-[9px] font-mono-tabular ${
@@ -363,7 +431,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
         </div>
 
         <span className="text-[10px] font-mono-tabular text-slate-400 whitespace-nowrap">
-          {(frequencyHz / 1_000_000).toFixed(3)} MHz · {getDisplayModeLabel(mode, activeTab)}
+          {(frequencyHz / 1_000_000).toFixed(3)} MHz · {getDisplayModeLabel(mode, activeTab, teleprinterVariant)}
         </span>
       </div>
 
@@ -383,7 +451,11 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           noiseBlankerPct={noiseBlankerPct}
           notchPct={notchPct}
           ritHz={ritHz}
-          rttyShiftHz={activeTab === 'jtty' ? jttyConfig.shiftHz : rttyConfig.shiftHz}
+          rttyShiftHz={
+            activeTab === 'jtty' || (activeTab !== 'rtty' && teleprinterVariant === 'JTTY')
+              ? jttyConfig.shiftHz
+              : rttyConfig.shiftHz
+          }
           isTransmitting={isTransmitting}
           micRms={micRms}
           mode={mode}
@@ -396,8 +468,41 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           onChangeZoom={onChangeZoom}
           isPoweredOn={isPoweredOn}
           isActive={activeTab === 'waterfall'}
+          rxSignalPeakDbm={rxSignalPeakDbm}
         />
       </div>
+
+      {/* TAB 1B: ROAMING AI QSO MODULE */}
+      {activeTab === 'aiqso' && (
+        <AiQsoModule
+          isPoweredOn={isPoweredOn}
+          callsign={callsign}
+          qth={qth}
+          band={band}
+          frequencyHz={frequencyHz}
+          mode={mode}
+          txPowerW={txPowerW}
+          antennaName={antennaName}
+          roamingAi={roamingAi}
+          roamingEval={roamingAiEval}
+          roamingLink={roamingAiLink}
+          history={roamingAiHistory}
+          isBusy={roamingAiBusy}
+          isAiSpeaking={roamingAiSpeaking}
+          isPttActive={isTransmitting}
+          readyToLog={roamingAiReadyToLog}
+          lastRstGiven={roamingAiLastRst}
+          lastOperatorNotes={roamingAiLastNotes}
+          errorMessage={roamingAiError}
+          onTuneToAi={() => onTuneToRoamingAi?.()}
+          onSummonAiHere={() => onSummonRoamingAiHere?.()}
+          onRoamNextBand={() => onRoamAiNextBand?.()}
+          onHearCq={() => onHearRoamingAiCq?.()}
+          onResetQso={() => onResetRoamingAiQso?.()}
+          onSendMessage={(m) => onSendRoamingAiMessage?.(m)}
+          onLogAiQso={() => onLogRoamingAiQso?.()}
+        />
+      )}
 
       {/* TAB 2: CW MODULE */}
       {activeTab === 'cw' && (
@@ -428,7 +533,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
               <span
                 data-testid="cw-decoded-readout"
                 className="text-slate-300 font-mono-tabular truncate text-[10px]"
-                title={cwDecodedText}
               >
                 {cwDecodeEnabled ? cwDecodedText : 'Decoder Paused'}
               </span>
@@ -454,7 +558,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 disabled={!isPoweredOn || isSendingCw}
                 onClick={onSendCwCq}
                 className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#273c56] bg-[#0e1725] hover:border-sky-400 text-[10px] font-display font-semibold text-sky-300 cursor-pointer whitespace-nowrap disabled:opacity-40"
-                title="Transmit an automated Morse CQ call on current frequency"
               >
                 <Send className="w-2.5 h-2.5" />
                 <span>Auto CQ</span>
@@ -679,7 +782,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                     onLogQso((resolvedFt8Target?.dxCall || ft8DxCall || '').trim(), 'FT8')
                   }
                   className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/25 text-sky-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                  title="Log FT8 QSO to station logbook"
                 >
                   <BookPlus className="w-2.5 h-2.5" />
                   <span>+Log</span>
@@ -758,11 +860,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                         className={`flex-1 min-w-0 text-left truncate ${
                           canClickDraft && isPoweredOn ? 'cursor-pointer hover:underline' : 'cursor-default'
                         }`}
-                        title={
-                          canClickDraft
-                            ? `Draft next FT8 exchange with ${row.callsign}`
-                            : row.message
-                        }
                       >
                         {row.message}
                       </button>
@@ -772,7 +869,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                           data-testid="ft8-reply-button"
                           disabled={!isPoweredOn || isSendingFt8}
                           aria-label={`Select reply to ${row.callsign}`}
-                          title={`Select reply to ${row.callsign} (press TX FT8 to transmit)`}
                           onClick={() => {
                             if (!isPoweredOn || isSendingFt8) return;
                             const reply = buildFt8AutoReplyPayload(
@@ -816,7 +912,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8DxCall('');
                 setFt8Message(formatFt8Cq(callsign, qth.grid));
               }}
-              title="Select CQ message (press TX FT8 to transmit)"
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-emerald-400 text-[10px] font-mono-tabular text-emerald-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               CQ
@@ -837,11 +932,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8AudioFreq(target.audioFreqHz);
                 setFt8Message(target.message);
               }}
-              title={
-                resolvedFt8Target
-                  ? `Select signal report ${resolvedFt8Target.report} for ${resolvedFt8Target.dxCall} (press TX FT8 to transmit)`
-                  : 'Select signal report (-07) on current FT8 frequency (press TX FT8 to transmit)'
-              }
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[10px] font-mono-tabular text-sky-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               RPT
@@ -859,11 +949,6 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
                 setFt8AudioFreq(audioFreqHz);
                 setFt8Message(rr73Message);
               }}
-              title={
-                resolvedFt8Target
-                  ? `Select RR73 QSO confirmation for ${resolvedFt8Target.dxCall} (press TX FT8 to transmit)`
-                  : 'Select RR73 confirmation on current FT8 frequency (press TX FT8 to transmit)'
-              }
               className="px-1.5 py-1 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[10px] font-mono-tabular text-slate-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               RR73
@@ -1071,6 +1156,9 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           propagation={propagation}
           qth={qth}
           txPowerW={txPowerW}
+          antennaId={antennaId}
+          rotorHeadingDeg={rotorHeadingDeg}
+          currentSwr={currentSwr}
           variant="expanded"
           onOpenPropagation={onOpenPropagation}
           onRefreshHourly={onRefreshHourly}
