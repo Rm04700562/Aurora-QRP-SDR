@@ -6,11 +6,13 @@ import {
   dbmToSMeterText,
   DEFAULT_S_METER_DB_PER_STEP,
   getSMeterS1ThresholdDbm,
+  latLonFromMaidenhead,
   maidenheadFromLatLon,
   MAX_S_METER_DB_PER_STEP,
   MIN_S_METER_DB_PER_STEP,
   S_METER_S9_REF_DBM,
 } from '../radio/physics';
+import { locateOperatorQth } from '../radio/gpsLocator';
 import { BandId, QthLocation } from '../types/radio';
 import { RotaryKnob } from './RotaryKnob';
 
@@ -40,6 +42,7 @@ interface StationSettingsModalProps {
   sMeterDbPerStep: number;
   currentNoiseFloorDbm: number;
   activeBand: BandId;
+  initialGpsStatus?: string | null;
   onSave: (next: {
     callsign: string;
     qth: QthLocation;
@@ -61,6 +64,7 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
   sMeterDbPerStep,
   currentNoiseFloorDbm,
   activeBand,
+  initialGpsStatus = null,
   onSave,
   onOpenCallsignRegistry,
   onClose,
@@ -74,7 +78,7 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
   const [draftSMeterDbPerStep, setDraftSMeterDbPerStep] = useState(() =>
     clampSMeterDbPerStep(sMeterDbPerStep)
   );
-  const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<string | null>(initialGpsStatus);
   const [locating, setLocating] = useState(false);
 
   useEffect(() => {
@@ -86,43 +90,37 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
     setDraftPower(txPowerW);
     setDraftComp(compressionPct);
     setDraftSMeterDbPerStep(clampSMeterDbPerStep(sMeterDbPerStep));
-    setGpsStatus(null);
-  }, [open, callsign, qth.lat, qth.lon, qth.grid, txPowerW, compressionPct, sMeterDbPerStep]);
+    setGpsStatus(initialGpsStatus ?? null);
+  }, [open, callsign, qth.lat, qth.lon, qth.grid, txPowerW, compressionPct, sMeterDbPerStep, initialGpsStatus]);
 
   if (!open) return null;
 
-  const handleUseGps = () => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGpsStatus('Browser geolocation unavailable.');
-      return;
-    }
+  const handleUseGps = async () => {
     setLocating(true);
     setGpsStatus('Detecting GPS coordinates...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(4));
-        const lon = Number(pos.coords.longitude.toFixed(4));
-        const grid = maidenheadFromLatLon(lat, lon);
-        setDraftLat(String(lat));
-        setDraftLon(String(lon));
-        setDraftGrid(grid);
-        setLocating(false);
-        setGpsStatus(`GPS locked: ${lat.toFixed(2)}, ${lon.toFixed(2)} (${grid})`);
-      },
-      (err) => {
-        setLocating(false);
-        setGpsStatus(err.message || 'Location permission denied.');
-      },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
-    );
+    const res = await locateOperatorQth();
+    setLocating(false);
+    if (res.qth) {
+      setDraftLat(String(res.qth.lat));
+      setDraftLon(String(res.qth.lon));
+      setDraftGrid(res.qth.grid);
+    }
+    setGpsStatus(res.statusText);
   };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedCall = draftCall.trim().toUpperCase().replace(/[^A-Z0-9/]/g, '').slice(0, 12) || callsign;
-    const lat = Math.max(-89, Math.min(89, Number(draftLat) || 0));
-    const lon = Math.max(-180, Math.min(180, Number(draftLon) || 0));
-    const grid = draftGrid.trim().toUpperCase() || maidenheadFromLatLon(lat, lon);
+    const parsedLat = Number(draftLat);
+    const parsedLon = Number(draftLon);
+    const safeLat = Number.isFinite(parsedLat) ? parsedLat : qth.lat;
+    const safeLon = Number.isFinite(parsedLon) ? parsedLon : qth.lon;
+    const lat = Number(Math.max(-89.9, Math.min(89.9, safeLat)).toFixed(4));
+    const lon = Number(Math.max(-180, Math.min(180, safeLon)).toFixed(4));
+    const trimmedGrid = draftGrid.trim().toUpperCase();
+    const grid = /^[A-R]{2}[0-9]{2}/.test(trimmedGrid)
+      ? trimmedGrid.slice(0, 4)
+      : maidenheadFromLatLon(lat, lon);
     onSave({
       callsign: cleanedCall,
       qth: { lat, lon, grid },
@@ -249,8 +247,13 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
               step="0.0001"
               value={draftLat}
               onChange={(e) => {
-                setDraftLat(e.target.value);
-                setDraftGrid(maidenheadFromLatLon(Number(e.target.value) || 0, Number(draftLon) || 0));
+                const raw = e.target.value;
+                setDraftLat(raw);
+                const nextLat = Number(raw);
+                const curLon = Number(draftLon);
+                if (raw.trim() !== '' && raw.trim() !== '-' && Number.isFinite(nextLat) && Number.isFinite(curLon)) {
+                  setDraftGrid(maidenheadFromLatLon(nextLat, curLon));
+                }
               }}
               className="w-full px-2.5 py-1.5 rounded border border-[#24364d] bg-[#080d14] font-mono-tabular text-xs text-white"
             />
@@ -265,8 +268,13 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
               step="0.0001"
               value={draftLon}
               onChange={(e) => {
-                setDraftLon(e.target.value);
-                setDraftGrid(maidenheadFromLatLon(Number(draftLat) || 0, Number(e.target.value) || 0));
+                const raw = e.target.value;
+                setDraftLon(raw);
+                const curLat = Number(draftLat);
+                const nextLon = Number(raw);
+                if (raw.trim() !== '' && raw.trim() !== '-' && Number.isFinite(curLat) && Number.isFinite(nextLon)) {
+                  setDraftGrid(maidenheadFromLatLon(curLat, nextLon));
+                }
               }}
               className="w-full px-2.5 py-1.5 rounded border border-[#24364d] bg-[#080d14] font-mono-tabular text-xs text-white"
             />
@@ -278,8 +286,17 @@ export const StationSettingsModal: React.FC<StationSettingsModalProps> = ({
             <input
               id="qth-grid"
               type="text"
+              maxLength={6}
               value={draftGrid}
-              onChange={(e) => setDraftGrid(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value.toUpperCase();
+                setDraftGrid(val);
+                const decoded = latLonFromMaidenhead(val);
+                if (decoded) {
+                  setDraftLat(String(decoded.lat));
+                  setDraftLon(String(decoded.lon));
+                }
+              }}
               className="w-full px-2.5 py-1.5 rounded border border-[#24364d] bg-[#080d14] font-mono-tabular text-xs text-sky-300 uppercase"
             />
           </div>

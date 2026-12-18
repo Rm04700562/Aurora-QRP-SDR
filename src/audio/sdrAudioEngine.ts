@@ -31,7 +31,9 @@ import {
   computeAntennaPropagationRxProfile,
   computeCalibratedAfGain,
   computeRadioVoiceFilterParams,
+  computeRxNoiseAgcDuckFactor,
   computeSidetoneGain,
+  computeVoiceBulletinAfGain,
   createDiodeSaturationCurve,
   normalizeIncomingRxVoipFrame,
   processTxMicFrame,
@@ -68,6 +70,8 @@ export interface SdrAudioParams {
 export class SdrAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private voiceMasterGain: GainNode | null = null;
+  private voiceBusCompressor: DynamicsCompressorNode | null = null;
   private masterLimiter: DynamicsCompressorNode | null = null;
   private sidetoneGain: GainNode | null = null;
   private rxHighpassFilter: BiquadFilterNode | null = null;
@@ -105,6 +109,7 @@ export class SdrAudioEngine {
 
   private voiceBulletinSrc: AudioBufferSourceNode | null = null;
   private voiceBulletinGain: GainNode | null = null;
+  private voiceBulletinAudible = false;
   private voiceBulletinAnalyser: AnalyserNode | null = null;
   private voiceEnvScratch: Float32Array | null = null;
   private voiceBulletinActiveUntilMs = 0;
@@ -251,6 +256,18 @@ export class SdrAudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0;
 
+      // Dedicated AI voice output gain + gentle voice-only peak leveler so speech stays loud and clear
+      // without triggering masterLimiter pumping that would suppress the continuous HF band noise floor
+      this.voiceMasterGain = this.ctx.createGain();
+      this.voiceMasterGain.gain.value = 0;
+
+      this.voiceBusCompressor = this.ctx.createDynamicsCompressor();
+      this.voiceBusCompressor.threshold.value = -9;
+      this.voiceBusCompressor.knee.value = 10;
+      this.voiceBusCompressor.ratio.value = 4.5;
+      this.voiceBusCompressor.attack.value = 0.004;
+      this.voiceBusCompressor.release.value = 0.14;
+
       // Brickwall safety output limiter protects mobile/desktop speakers at high AF Gain
       this.masterLimiter = this.ctx.createDynamicsCompressor();
       this.masterLimiter.threshold.value = -2.5;
@@ -283,6 +300,8 @@ export class SdrAudioEngine {
 
       this.sidetoneGain.connect(this.txAnalyser);
       this.sidetoneGain.connect(this.masterLimiter);
+      this.voiceMasterGain.connect(this.voiceBusCompressor);
+      this.voiceBusCompressor.connect(this.masterLimiter);
       this.masterLimiter.connect(this.ctx.destination);
 
       const bufferSize = this.ctx.sampleRate * 4;
@@ -361,13 +380,31 @@ export class SdrAudioEngine {
     return this.ctx;
   }
 
-  public unlockFromUserGesture(): Promise<boolean> {
+  private async resumeContextWithTimeout(ctx: AudioContext, timeoutMs = 550): Promise<boolean> {
+    if (ctx.state === 'running') return true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    return (ctx.state as string) === 'running';
+  }
+
+  public async unlockFromUserGesture(): Promise<boolean> {
     const ctx = this.ensureContext();
-    if (!ctx) return Promise.resolve(false);
+    if (!ctx) return false;
     if (ctx.state === 'running') {
       this.updateParams(this.currentParams);
       this.notifyRunningState();
-      return Promise.resolve(true);
+      return true;
     }
     // Prime 1-frame silent buffer synchronously inside user gesture for WebKit/Safari/iOS audio unlock
     try {
@@ -379,35 +416,24 @@ export class SdrAudioEngine {
     } catch {
       // Ignore if context is already starting
     }
-    try {
-      const resumePromise = ctx.resume();
-      return resumePromise
-        .then(() => {
-          this.updateParams(this.currentParams);
-          this.notifyRunningState();
-          return ctx.state === 'running';
-        })
-        .catch(() => {
-          this.notifyRunningState();
-          return false;
-        });
-    } catch {
-      this.notifyRunningState();
-      return Promise.resolve(false);
+    const running = await this.resumeContextWithTimeout(ctx, 550);
+    if (running) {
+      this.updateParams(this.currentParams);
     }
+    this.notifyRunningState();
+    return running;
   }
 
   public async resumeIfNeeded(): Promise<boolean> {
     const ctx = this.ensureContext();
     if (!ctx) return false;
     if (shouldUnlockAudioState(ctx.state)) {
-      try {
-        await ctx.resume();
+      const running = await this.resumeContextWithTimeout(ctx, 550);
+      if (running) {
         this.updateParams(this.currentParams);
-      } catch {
-        this.notifyRunningState();
-        return false;
       }
+      this.notifyRunningState();
+      return running;
     }
     this.notifyRunningState();
     return ctx.state === 'running';
@@ -426,6 +452,11 @@ export class SdrAudioEngine {
     this.updateParams({ ...this.currentParams, audioEnabled: enabled });
   }
 
+  public setAfGainPct(afGainPct: number) {
+    const clamped = Math.max(0, Math.min(100, afGainPct));
+    this.updateParams({ ...this.currentParams, afGainPct: clamped });
+  }
+
   public updateParams(next: SdrAudioParams) {
     if ((!next.isTransmitting || next.isPoweredOn === false) && (this.micActive || this.micStream)) {
       this.stopMicrophone();
@@ -441,7 +472,19 @@ export class SdrAudioEngine {
     const now = this.ctx.currentTime;
     const powered = next.isPoweredOn ?? true;
     const af = computeCalibratedAfGain(next.afGainPct, next.audioEnabled, powered, next.isTransmitting);
+    this.masterGain.gain.cancelScheduledValues(now);
     this.masterGain.gain.setTargetAtTime(af, now, 0.02);
+
+    if (this.voiceMasterGain) {
+      const voiceAf = computeVoiceBulletinAfGain(
+        next.afGainPct,
+        next.audioEnabled,
+        powered,
+        next.isTransmitting
+      );
+      this.voiceMasterGain.gain.cancelScheduledValues(now);
+      this.voiceMasterGain.gain.setTargetAtTime(voiceAf, now, 0.02);
+    }
 
     if (this.sidetoneGain) {
       const side = computeSidetoneGain(next.afGainPct, next.audioEnabled, powered) * (next.sidetoneGainScale ?? 1.0);
@@ -494,13 +537,15 @@ export class SdrAudioEngine {
     const rfScale = 0.25 + (next.rfGainPct / 100) * 1.1;
     const nrAttenuation = 1 - (next.noiseReductionPct / 100) * 0.8;
     const modeHissBoost = next.mode === 'FM' ? 1.35 : next.mode === 'CW' ? 0.75 : 0.95;
-    // Smooth HF AGC capture: weak signals sit in full band noise while strong beam signals quiet the hiss
-    const agcDuck =
-      next.bestSignalInPassband && next.bestSignalSnrDb > 4
-        ? Math.max(0.34, 1.0 - Math.min(1, (next.bestSignalSnrDb - 4) / 40) * 0.66)
-        : 1.0;
+    // Authentic HF receiver AGC noise settling: strong QSOs gently soften the hiss by ~2-6 dB
+    // while keeping continuous band white noise and atmospheric QRN alive underneath every QSO
+    const { noiseDuck, impulseDuck } = computeRxNoiseAgcDuckFactor({
+      bestSignalInPassband: next.bestSignalInPassband,
+      bestSignalSnrDb: next.bestSignalSnrDb,
+      isVoiceBulletinPlaying: Boolean(this.voiceBulletinSrc && this.voiceBulletinAudible),
+    });
     const targetNoise = powered
-      ? 0.16 * rfScale * nrAttenuation * rxProfile.qrnNoiseScale * modeHissBoost * agcDuck
+      ? 0.16 * rfScale * nrAttenuation * rxProfile.qrnNoiseScale * modeHissBoost * noiseDuck
       : 0;
     this.noiseGain.gain.setTargetAtTime(targetNoise, now, 0.05);
 
@@ -510,7 +555,7 @@ export class SdrAudioEngine {
     }
     if (this.impulseGain) {
       const targetImpulse = powered
-        ? 0.2 * rfScale * rxProfile.qrnImpulseScale * agcDuck * nbParams.impulseAttenuation
+        ? 0.2 * rfScale * rxProfile.qrnImpulseScale * nbParams.impulseAttenuation * impulseDuck
         : 0;
       this.impulseGain.gain.setTargetAtTime(targetImpulse, now, 0.03);
     }
@@ -1104,13 +1149,20 @@ export class SdrAudioEngine {
     }
     this.voiceBulletinSrc = null;
     this.voiceBulletinGain = null;
+    this.voiceBulletinAudible = false;
+    this.updateParams(this.currentParams);
   }
 
   public setRxVoiceBulletinParams(gainLevel: number, freqOffsetHz = 0) {
     if (!this.ctx) return;
     if (this.voiceBulletinGain) {
-      const clamped = Math.max(0.015, Math.min(1.6, gainLevel));
+      const clamped = Math.max(0, Math.min(2.45, Number.isFinite(gainLevel) ? gainLevel : 0));
+      const nowAudible = clamped > 0.01;
       this.voiceBulletinGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.04);
+      if (nowAudible !== this.voiceBulletinAudible) {
+        this.voiceBulletinAudible = nowAudible;
+        this.updateParams(this.currentParams);
+      }
     }
     if (this.voiceBulletinSrc) {
       // Keep SSB detune subtle (+/-35 cents) so tuning offsets never shift male voices into female pitch or vice versa
@@ -1120,25 +1172,33 @@ export class SdrAudioEngine {
   }
 
   /**
-   * Decodes and plays a WAV AI voice broadcast/QSO through a warm communications SSB
-   * voice path (105-3000 Hz -> AGC -> AF Gain -> Master Limiter) that preserves both
-   * deep adult male baritone resonance (110-135 Hz) and natural female clarity (195-230 Hz).
+   * Decodes and plays a WAV AI voice broadcast/QSO through a warm, loud, crystal-clear wide-SSB
+   * voice path (95-3800 Hz -> Presence -> Laptop Voice Gain -> Voice Compressor -> Master Limiter)
+   * with authentic HF AGC quieting so continuous band static stays audible underneath every QSO.
    */
   public async playRxVoiceBulletin(
     wavArrayBuffer: ArrayBuffer,
-    gainLevel = 0.72,
+    gainLevel = 1.15,
     freqOffsetHz = 0,
     onEnded?: () => void
   ): Promise<boolean> {
     this.stopRxVoiceBulletin();
     const epoch = this.voiceBulletinEpoch;
+    if (
+      this.currentParams.isPoweredOn === false ||
+      !this.currentParams.audioEnabled ||
+      this.currentParams.isTransmitting ||
+      this.currentParams.afGainPct <= 0
+    ) {
+      return false;
+    }
     const ctx = this.ensureContext();
     if (!ctx) return false;
 
     if (shouldUnlockAudioState(ctx.state)) {
-      try {
-        await ctx.resume();
-      } catch {
+      const running = await this.resumeContextWithTimeout(ctx, 550);
+      this.notifyRunningState();
+      if (!running) {
         return false;
       }
     }
@@ -1152,8 +1212,18 @@ export class SdrAudioEngine {
     } catch {
       return false;
     }
+    if (!Number.isFinite(decoded.duration) || decoded.duration <= 0.05) {
+      return false;
+    }
 
-    if (epoch !== this.voiceBulletinEpoch || this.currentParams.isTransmitting) {
+    const postDecodeParams = this.currentParams;
+    if (
+      epoch !== this.voiceBulletinEpoch ||
+      postDecodeParams.isPoweredOn === false ||
+      !postDecodeParams.audioEnabled ||
+      postDecodeParams.isTransmitting ||
+      postDecodeParams.afGainPct <= 0
+    ) {
       return false;
     }
 
@@ -1162,54 +1232,74 @@ export class SdrAudioEngine {
     // Clamp detune to +/-35 cents max so male/female vocal register is always preserved faithfully
     src.detune.value = Math.max(-35, Math.min(35, freqOffsetHz * 0.02));
 
-    // Dedicated warm SSB voice filter (105 Hz HPF -> 3000 Hz LPF -> gentle +2 dB @ 1650 Hz presence)
-    // avoids the steep 340 Hz + 1350 Hz IF bandpass that otherwise strips -40 dB of male chest fundamentals
+    // Dedicated warm wide-SSB voice filter (95 Hz HPF -> 3800 Hz LPF -> +2.2 dB @ 1850 Hz clarity)
+    // preserves full human vocal warmth, breath, and consonant clarity cleanly above band noise.
     const voiceHp = ctx.createBiquadFilter();
     voiceHp.type = 'highpass';
-    voiceHp.frequency.value = 105;
-    voiceHp.Q.value = 0.707;
+    voiceHp.frequency.value = 95;
+    voiceHp.Q.value = 0.65;
 
     const voiceLp = ctx.createBiquadFilter();
     voiceLp.type = 'lowpass';
-    voiceLp.frequency.value = 3000;
-    voiceLp.Q.value = 0.75;
+    voiceLp.frequency.value = 3800;
+    voiceLp.Q.value = 0.65;
 
     const voicePresence = ctx.createBiquadFilter();
     voicePresence.type = 'peaking';
-    voicePresence.frequency.value = 1650;
-    voicePresence.Q.value = 1.0;
-    voicePresence.gain.value = 2.0;
+    voicePresence.frequency.value = 1850;
+    voicePresence.Q.value = 0.85;
+    voicePresence.gain.value = 2.6;
 
     const gain = ctx.createGain();
-    const clampedGain = Math.max(0.015, Math.min(1.6, gainLevel));
+    const clampedGain = Math.max(0.1, Math.min(2.45, gainLevel));
     const now = ctx.currentTime;
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(clampedGain, now + 0.04);
+    gain.gain.linearRampToValueAtTime(clampedGain, now + 0.03);
 
-    const dest =
-      this.rxAgcCompressor ??
-      this.masterGain ??
-      ctx.destination;
+    // Ensure voiceMasterGain is audibly open right at playback start so first syllables are never muted
+    const targetVoiceAf = computeVoiceBulletinAfGain(
+      postDecodeParams.afGainPct,
+      postDecodeParams.audioEnabled,
+      postDecodeParams.isPoweredOn ?? true,
+      false
+    );
+    if (targetVoiceAf <= 0) {
+      return false;
+    }
+    if (this.voiceMasterGain) {
+      this.voiceMasterGain.gain.cancelScheduledValues(now);
+      this.voiceMasterGain.gain.setValueAtTime(targetVoiceAf, now);
+    }
+
+    // Route directly through dedicated voiceMasterGain -> masterLimiter (bypassing steep QRN AF taper & rxAgcCompressor)
+    const dest = this.voiceMasterGain ?? this.masterGain ?? ctx.destination;
 
     src.connect(voiceHp);
     voiceHp.connect(voiceLp);
     voiceLp.connect(voicePresence);
     voicePresence.connect(gain);
     gain.connect(dest);
+    if (this.rxAnalyser) {
+      gain.connect(this.rxAnalyser);
+    }
     if (this.voiceBulletinAnalyser) {
       gain.connect(this.voiceBulletinAnalyser);
     }
 
     this.voiceBulletinSrc = src;
     this.voiceBulletinGain = gain;
+    this.voiceBulletinAudible = clampedGain > 0.01;
     this.voiceBulletinActiveUntilMs = Date.now() + Math.round(decoded.duration * 1000) + 150;
+    this.updateParams(this.currentParams);
 
     src.onended = () => {
       const stillCurrent = this.voiceBulletinSrc === src && epoch === this.voiceBulletinEpoch;
       if (this.voiceBulletinSrc === src) {
         this.voiceBulletinSrc = null;
         this.voiceBulletinGain = null;
+        this.voiceBulletinAudible = false;
         this.voiceBulletinActiveUntilMs = 0;
+        this.updateParams(this.currentParams);
       }
       try {
         src.disconnect();

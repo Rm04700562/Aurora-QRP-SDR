@@ -47,7 +47,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   onSetAdminToken,
   onClose,
 }) => {
-  const [operatorInput, setOperatorInput] = useState('ZS1ROM');
+  const [requiredOperator, setRequiredOperator] = useState('ZS1AR');
+  const [operatorInput, setOperatorInput] = useState('ZS1AR');
   const [passwordInput, setPasswordInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [statusLoaded, setStatusLoaded] = useState(false);
@@ -82,9 +83,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         const statusRes = await fetch('/api/admin/status', { cache: 'no-store' });
         if (statusRes.ok) {
           const s = (await statusRes.json()) as {
+            requiredOperator?: string;
             requiresSetup?: boolean;
             authSource?: 'env' | 'claimed' | 'unconfigured';
           };
+          if (s.requiredOperator) {
+            setRequiredOperator(s.requiredOperator);
+            setOperatorInput((prev) => (prev === 'ZS1AR' || !prev ? s.requiredOperator! : prev));
+          }
           setRequiresSetup(Boolean(s.requiresSetup));
           if (s.authSource) setAuthSource(s.authSource);
           setStatusLoaded(true);
@@ -97,7 +103,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           });
           if (memRes.status === 401) {
             onSetAdminToken(null);
-            setAuthError('Admin session expired. Please sign in as ZS1ROM again.');
+            setAuthError(`Admin session expired. Please sign in as ${requiredOperator} again.`);
             return;
           }
           if (memRes.ok) {
@@ -116,9 +122,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               data.blockedEntries ??
                 bannedList.map((call) => ({
                   callsign: call,
-                  reason: 'Blocked by ZS1ROM Net Control',
+                  reason: `Blocked by ${requiredOperator} Net Control`,
                   blockedAt: '',
-                  blockedBy: 'ZS1ROM',
+                  blockedBy: requiredOperator,
                 }))
             );
             setAssistDrafts((prev) => {
@@ -149,7 +155,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         if (!silent) setRefreshing(false);
       }
     },
-    [onSetAdminToken]
+    [onSetAdminToken, requiredOperator]
   );
 
   useEffect(() => {
@@ -224,7 +230,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       }
       setPasswordInput('');
       setRequiresSetup(false);
-      setActionMsg('ZS1ROM Net Control Console unlocked.');
+      setActionMsg(`${requiredOperator} Net Control Console unlocked.`);
       onSetAdminToken(data.token);
     } catch {
       setAuthError('Unable to reach server.');
@@ -276,7 +282,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           newBand: draft.band !== station.band ? draft.band : undefined,
           message:
             draft.message.trim() ||
-            `ZS1ROM updated your station (${draft.callsign}) to assist you.`,
+            `${requiredOperator} updated your station (${draft.callsign}) to assist you.`,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -359,10 +365,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setActionError(null);
     const defaultReason =
       mode === 'block'
-        ? 'Blocked from program by ZS1ROM Net Control'
+        ? `Blocked from program by ${requiredOperator} Net Control`
         : mode === 'remove'
-        ? 'Removed from program by ZS1ROM Net Control'
-        : 'Disconnected by ZS1ROM Net Control';
+        ? `Removed from program by ${requiredOperator} Net Control`
+        : `Disconnected by ${requiredOperator} Net Control`;
     try {
       const res = await fetch('/api/admin/remove', {
         method: 'POST',
@@ -491,7 +497,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setCurrentPassInput('');
       setNewPassInput('');
       setShowChangePassword(false);
-      setActionMsg('ZS1ROM admin password updated and saved.');
+      setActionMsg(`${requiredOperator} admin password updated and saved.`);
     } catch {
       setActionError('Network error while updating password.');
     }
@@ -515,7 +521,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 id="admin-modal-title" className="font-display text-lg font-bold text-white">
-                  ZS1ROM Net Control Admin Console
+                  {requiredOperator} Net Control Admin Console
                 </h2>
                 {adminToken && (
                   <span
@@ -528,7 +534,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-400">
-                Restricted strictly to operator <span className="font-mono-tabular text-rose-300">ZS1ROM</span> to assist, announce, or moderate members.
+                Restricted strictly to operator <span className="font-mono-tabular text-rose-300">{requiredOperator}</span> to assist, announce, or moderate members.
               </p>
             </div>
           </div>
@@ -557,7 +563,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         {!adminToken ? (
           <div
             role="group"
-            aria-label="Unlock ZS1ROM Console"
+            aria-label={`Unlock ${requiredOperator} Console`}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !loading && passwordInput) {
                 e.preventDefault();
@@ -572,23 +578,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 {!statusLoaded
                   ? 'Checking Admin Console Status...'
                   : requiresSetup
-                  ? 'Initialize ZS1ROM Access Key'
-                  : 'Unlock ZS1ROM Console'}
+                  ? `Initialize ${requiredOperator} Access Key`
+                  : `Unlock ${requiredOperator} Console`}
               </span>
             </div>
 
             {statusLoaded && requiresSetup && (
               <p className="text-[11px] text-amber-200 leading-relaxed">
                 First-time setup: choose a server-side access key (6–64 characters) for{' '}
-                <strong>ZS1ROM</strong>, or configure <code>ADMIN_PASSCODE</code> in Secrets.
+                <strong>{requiredOperator}</strong>, or configure <code>ADMIN_PASSCODE</code> in Secrets.
               </p>
             )}
 
             {statusLoaded && !requiresSetup && (
               <p className="text-[11px] text-slate-400 leading-relaxed">
                 {authSource === 'env'
-                  ? 'Enter the ADMIN_PASSCODE configured in Secrets for ZS1ROM.'
-                  : 'Enter your claimed ZS1ROM Net Control access key.'}
+                  ? `Enter the ADMIN_PASSCODE configured in Secrets for ${requiredOperator}.`
+                  : `Enter your claimed ${requiredOperator} Net Control access key.`}
               </p>
             )}
 
@@ -602,14 +608,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             )}
 
             <div>
-              <label htmlFor="zs1rom-callsign-field" className="block text-xs text-slate-300 mb-1">
+              <label htmlFor="admin-callsign-field" className="block text-xs text-slate-300 mb-1">
                 Authorized Operator Callsign
               </label>
               <input
-                id="zs1rom-callsign-field"
+                id="admin-callsign-field"
                 data-testid="admin-operator-input"
                 type="text"
-                name="zs1rom-operator-callsign"
+                name="admin-operator-callsign"
                 value={operatorInput}
                 onChange={(e) => setOperatorInput(e.target.value.toUpperCase())}
                 autoComplete="off"
@@ -624,18 +630,22 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             </div>
 
             <div>
-              <label htmlFor="zs1rom-access-key" className="block text-xs text-slate-300 mb-1">
-                ZS1ROM Access Key
+              <label htmlFor="admin-access-key" className="block text-xs text-slate-300 mb-1">
+                {requiredOperator} Access Key
               </label>
               <div className="relative">
                 <input
-                  id="zs1rom-access-key"
+                  id="admin-access-key"
                   data-testid="admin-password-input"
                   type={SUPPORTS_CSS_TEXT_SECURITY ? 'text' : showPassword ? 'text' : 'password'}
-                  name="zs1rom-console-key"
+                  name="admin-console-key"
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder={requiresSetup ? 'Choose ZS1ROM access key (min 6 chars)' : 'Enter ZS1ROM access key'}
+                  placeholder={
+                    requiresSetup
+                      ? `Choose ${requiredOperator} access key (min 6 chars)`
+                      : `Enter ${requiredOperator} access key`
+                  }
                   autoComplete="off"
                   aria-autocomplete="none"
                   autoCorrect="off"
@@ -838,7 +848,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               {showChangePassword && authSource === 'claimed' && (
                 <div
                   role="group"
-                  aria-label="Update ZS1ROM Access Key"
+                  aria-label={`Update ${requiredOperator} Access Key`}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && currentPassInput && newPassInput.trim().length >= 6) {
                       e.preventDefault();
@@ -849,7 +859,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 >
                   <input
                     type={SUPPORTS_CSS_TEXT_SECURITY ? 'text' : 'password'}
-                    name="zs1rom-current-key"
+                    name="admin-current-key"
                     value={currentPassInput}
                     onChange={(e) => setCurrentPassInput(e.target.value)}
                     placeholder="Current access key"
@@ -866,7 +876,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   />
                   <input
                     type={SUPPORTS_CSS_TEXT_SECURITY ? 'text' : 'password'}
-                    name="zs1rom-next-key"
+                    name="admin-next-key"
                     value={newPassInput}
                     onChange={(e) => setNewPassInput(e.target.value)}
                     placeholder="New access key (min 6 chars)"
@@ -905,7 +915,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       band: st.band,
                       message: '',
                     };
-                    const isSelfAdmin = st.callsign === 'ZS1ROM';
+                    const isSelfAdmin = st.callsign === requiredOperator;
                     return (
                       <div
                         key={st.id}
@@ -1042,7 +1052,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="text-slate-400">{r.countryName}</span>
-                        {r.callsign !== 'ZS1ROM' && (
+                        {r.callsign !== requiredOperator && (
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"

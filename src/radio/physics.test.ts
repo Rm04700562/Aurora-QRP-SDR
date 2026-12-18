@@ -55,6 +55,7 @@ import {
   isPropagationSnapshotStale,
   isSameFrequencyAndPropagationOpen,
   isSwrHigh,
+  latLonFromMaidenhead,
   maidenheadFromLatLon,
   MAX_PA_POWER_W,
   MAX_TX_POWER_W,
@@ -112,6 +113,25 @@ test('great-circle distance and bearing match real geography', () => {
   const bearing = calculateBearingDeg(durban, frankfurt);
   assert.ok(bearing >= 340 || bearing <= 355, `Expected ~346 deg, got ${bearing}`);
   assert.equal(maidenheadFromLatLon(-29.8587, 31.0218), 'KG50');
+});
+
+test('latLonFromMaidenhead decodes 4-char/6-char grids and guards invalid/NaN coords', () => {
+  const jf96 = latLonFromMaidenhead('jf96');
+  assert.ok(jf96);
+  assert.equal(jf96.grid, 'JF96');
+  assert.ok(Math.abs(jf96.lat - -33.5) < 0.01);
+  assert.ok(Math.abs(jf96.lon - 19.0) < 0.01);
+
+  const sub = latLonFromMaidenhead('JO40db');
+  assert.ok(sub);
+  assert.equal(sub.grid, 'JO40');
+  assert.ok(sub.lat > 50 && sub.lat < 51);
+  assert.ok(sub.lon > 8 && sub.lon < 9);
+
+  assert.equal(latLonFromMaidenhead(''), null);
+  assert.equal(latLonFromMaidenhead('ZZ99'), null);
+  assert.equal(latLonFromMaidenhead('JO4'), null);
+  assert.equal(maidenheadFromLatLon(Number.NaN, Number.POSITIVE_INFINITY), 'JJ00');
 });
 
 test('5-element Yagi exhibits strong forward gain and ~22dB F/B attenuation', () => {

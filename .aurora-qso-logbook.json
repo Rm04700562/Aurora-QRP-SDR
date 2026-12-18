@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "owners": {
+    "faa0cd3e737a2a7c8f82fe6b3aaa2f52b7b9b1f38968a6d816d0e3d3cfc68405": {
+      "qsos": [
+        {
+          "id": "qso-1797519056741-yo21o6",
+          "timestampUtc": "2026-12-17 14:50 UTC",
+          "callsign": "ZS6PVD",
+          "band": "17m",
+          "frequencyHz": 18130000,
+          "mode": "USB",
+          "rstSent": "59",
+          "rstRcvd": "59",
+          "powerW": 15,
+          "grid": "KG43",
+          "notes": ""
+        }
+      ],
+      "deletedIds": []
+    },
+    "6de22adb2392fcecff803e1823cc88ff1fda42060054524ea046739a21140ca5": {
+      "qsos": [],
+      "deletedIds": [
+        "qso-test-alpha-1797520269016"
+      ]
+    },
+    "4ff30f27d82a7788f148f55d7944e3807f6f7ef7f6954e8694563287443e55f0": {
+      "qsos": [],
+      "deletedIds": [
+        "qso-test-bravo-1797520269047"
+      ]
+    }
+  }
+}

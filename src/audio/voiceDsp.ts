@@ -208,6 +208,63 @@ export function computeSidetoneGain(
 }
 
 /**
+ * Laptop-friendly AF gain taper for AI operator voices so speech remains loud, warm,
+ * and clearly intelligible over HF static at mid/low AF Gain settings while strictly
+ * returning 0 when AF Gain is 0%, Audio is Off, Radio is Off, or Transmitting.
+ */
+export function computeVoiceBulletinAfGain(
+  afGainPct: number,
+  audioEnabled: boolean,
+  isPoweredOn: boolean,
+  isTransmitting: boolean
+): number {
+  if (!isPoweredOn || !audioEnabled || isTransmitting) return 0;
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(afGainPct) ? afGainPct : 0));
+  if (clamped <= 0) return 0;
+  return Number((0.42 + 0.58 * Math.pow(clamped / 100, 0.8)).toFixed(4));
+}
+
+export interface RxNoiseAgcDuckParams {
+  bestSignalInPassband: boolean;
+  bestSignalSnrDb: number;
+  isVoiceBulletinPlaying: boolean;
+}
+
+export interface RxNoiseAgcDuckResult {
+  noiseDuck: number;
+  impulseDuck: number;
+}
+
+/**
+ * Models authentic HF transceiver AGC capture on continuous band white noise and atmospheric QRN.
+ * On a real HF radio, strong incoming QSOs gently settle the noise floor by ~2 to 6 dB rather than
+ * gating or stopping white noise completely, and never double-duck across overlapping AGC stages.
+ */
+export function computeRxNoiseAgcDuckFactor(
+  params: RxNoiseAgcDuckParams
+): RxNoiseAgcDuckResult {
+  const effectiveSnrDb = params.bestSignalInPassband
+    ? Math.max(0, Number.isFinite(params.bestSignalSnrDb) ? params.bestSignalSnrDb : 0)
+    : 0;
+  const snrNorm = effectiveSnrDb > 4 ? Math.min(1, (effectiveSnrDb - 4) / 40) : 0;
+
+  // Smooth real-radio AGC noise settling: 1.00 on idle/weak DX down to 0.56 (-5 dB) on booming S9+ signals
+  const snrNoiseDuck = 1.0 - snrNorm * 0.44;
+  // Active voice QSO engages gentle AGC capture (0.72 on weak QSOs .. 0.52 on strong S9+ QSOs)
+  const voiceAgcDuck = params.isVoiceBulletinPlaying
+    ? Math.max(0.52, 0.72 - snrNorm * 0.2)
+    : 1.0;
+
+  // Apply the single governing AGC level (never multiply both together) with a firm real-radio floor >= 0.50
+  const noiseDuck = Number(Math.max(0.5, Math.min(snrNoiseDuck, voiceAgcDuck)).toFixed(4));
+  // Atmospheric QRN crackle stays at full 1.0 on idle bands and stays continuously alive underneath QSOs (floor >= 0.45)
+  const impulseDuck =
+    noiseDuck >= 0.999 ? 1.0 : Number(Math.max(0.45, noiseDuck * 0.92).toFixed(4));
+
+  return { noiseDuck, impulseDuck };
+}
+
+/**
  * Computes multi-stage IF crystal filter & communications voice EQ parameters
  * so voice modes (USB/LSB/AM/FM) sound like an HF transceiver rather than wideband VoIP chat.
  */

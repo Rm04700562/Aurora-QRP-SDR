@@ -47,10 +47,19 @@ import {
   VoiceBroadcastBand,
 } from './radio/beacons';
 import {
+  computeRoamingVoiceOutputGain,
   evaluateRoamingAiLink,
+  type ClientPropagationOverride,
   type RoamingAiLinkEvaluation,
 } from './radio/roamingAiLink';
-import { getDefaultSpanKhzForBandAndMode, WaterfallSignalBurst } from './radio/waterfall';
+import { locateOperatorQth } from './radio/gpsLocator';
+import {
+  buildActiveWaterfallStations,
+  getDefaultSpanKhzForBandAndMode,
+  isRoamingAiStationId,
+  ROAMING_AI_STATION_ID,
+  WaterfallSignalBurst,
+} from './radio/waterfall';
 import {
   decodeBase64ToRgb,
   DEFAULT_JTTY_CONFIG,
@@ -80,6 +89,8 @@ import {
 } from './radio/modeControls';
 import { resolveVfoSwapState, resolveVfoSwitchState } from './radio/vfoSync';
 import {
+  getLogbookOwnerScopeSuffix,
+  getOrCreateLogbookOwnerSecret,
   loadLocalDeletedQsoIds,
   loadLocalQsoLog,
   mergeQsoLogbooks,
@@ -87,6 +98,7 @@ import {
   persistRemovedLocalQso,
   saveLocalDeletedQsoIds,
   saveLocalQsoLog,
+  setCustomLogbookOwnerSecret,
 } from './radio/qsoLogPersistence';
 import {
   BANDS,
@@ -228,7 +240,8 @@ function nowUtcStamp(): string {
 }
 
 function decodeBase64ToArrayBufferGlobal(base64: string): ArrayBuffer {
-  const binary = window.atob(base64);
+  const clean = (base64.includes(',') ? base64.split(',')[1] : base64).replace(/\s+/g, '');
+  const binary = window.atob(clean);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
@@ -301,6 +314,15 @@ export default function App() {
   // Station identity & network
   const [callsign, setCallsign] = useState(initialIdentity.callsign);
   const [callsignPermanent, setCallsignPermanent] = useState(initialIdentity.callsignPermanent);
+  const [logbookSecretVersion, setLogbookSecretVersion] = useState<number>(0);
+  const logbookOwnerSecret = useMemo(
+    () => getOrCreateLogbookOwnerSecret(callsign),
+    [callsign, logbookSecretVersion]
+  );
+  const logbookOwnerScope = useMemo(
+    () => getLogbookOwnerScopeSuffix(logbookOwnerSecret),
+    [logbookOwnerSecret]
+  );
   const [qth, setQth] = useState<QthLocation>(initialIdentity.qth);
   const [serverId, setServerId] = useState('global');
   const [groupId, setGroupId] = useState('open-hf');
@@ -320,6 +342,9 @@ export default function App() {
   const [roamingAi, setRoamingAi] = useState<RoamingAiState | null>(null);
   const roamingAiRef = useRef<RoamingAiState | null>(null);
   roamingAiRef.current = roamingAi;
+  const [roamingAiRoster, setRoamingAiRoster] = useState<RoamingAiState[]>([]);
+  const roamingAiRosterRef = useRef<RoamingAiState[]>([]);
+  roamingAiRosterRef.current = roamingAiRoster;
   const [roamingAiHistory, setRoamingAiHistory] = useState<RoamingAiQsoMessage[]>([]);
   const roamingAiHistoryRef = useRef<RoamingAiQsoMessage[]>([]);
   roamingAiHistoryRef.current = roamingAiHistory;
@@ -334,7 +359,35 @@ export default function App() {
   const [roamingAiLastNotes, setRoamingAiLastNotes] = useState('');
   const [roamingAiError, setRoamingAiError] = useState<string | null>(null);
   const voiceBulletinOwnerRef = useRef<'arrl' | 'roaming-ai' | null>(null);
+  const speakingRoamingKeyRef = useRef<string | null>(null);
+  const roamingAudioGraceUntilMsRef = useRef<number>(0);
+  const roamingAiCqInFlightRef = useRef<boolean>(false);
   const lastRoamingAutoCqRef = useRef<{ key: string; atMs: number }>({ key: '', atMs: 0 });
+  const pendingArrlReplayRef = useRef<boolean>(false);
+  const pendingRoamingAudioRef = useRef<{
+    audioBase64: string;
+    cwReplyText?: string;
+    meta?: {
+      qsoStage?: RoamingAiState['qsoStage'];
+      state?: RoamingAiState;
+      replyText?: string;
+      modeOverride?: RadioMode;
+      audioSource?: 'neural' | 'gemini' | 'backup' | 'fallback';
+    };
+  } | null>(null);
+  const playRoamingAiAudioOverAirRef = useRef<
+    ((
+      audioBase64: string,
+      cwReplyText?: string,
+      meta?: {
+        qsoStage?: RoamingAiState['qsoStage'];
+        state?: RoamingAiState;
+        replyText?: string;
+        modeOverride?: RadioMode;
+        audioSource?: 'neural' | 'gemini' | 'backup' | 'fallback';
+      }
+    ) => Promise<void>) | null
+  >(null);
   const pttVoiceBufferRef = useRef<{ chunks: Uint8Array[]; totalBytes: number; sampleRate: number }>({
     chunks: [],
     totalBytes: 0,
@@ -384,6 +437,158 @@ export default function App() {
   const [filterWidthKhz, setFilterWidthKhz] = useState(2.4);
   const [rfGainPct, setRfGainPct] = useState(52);
   const [afGainPct, setAfGainPct] = useState(68);
+  const afGainPctRef = useRef(afGainPct);
+  afGainPctRef.current = afGainPct;
+  // Persistent pre-unlocked HTMLAudioElement so fallback playback succeeds even seconds after await fetch()
+  const sharedVoiceHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sharedVoiceHtmlAudioPrimedRef = useRef<boolean>(false);
+  const ensureSharedVoiceHtmlAudio = useCallback((): HTMLAudioElement | null => {
+    if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+    if (!sharedVoiceHtmlAudioRef.current) {
+      const el = new Audio();
+      el.preload = 'auto';
+      sharedVoiceHtmlAudioRef.current = el;
+    }
+    return sharedVoiceHtmlAudioRef.current;
+  }, []);
+  const sharedVoicePrimeTokenRef = useRef<number>(0);
+  const roamingHtmlAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  const stopRoamingHtmlAudio = useCallback(() => {
+    const active = roamingHtmlAudioRef.current;
+    if (!active) return;
+    roamingHtmlAudioRef.current = null;
+    try {
+      active.audio.onended = null;
+      active.audio.onerror = null;
+      active.audio.pause();
+    } catch {
+      // Ignore HTML audio cleanup errors
+    }
+    try {
+      URL.revokeObjectURL(active.url);
+    } catch {
+      // Ignore object URL revoke errors
+    }
+  }, []);
+  const arrlHtmlAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  const stopArrlHtmlAudio = useCallback(() => {
+    const active = arrlHtmlAudioRef.current;
+    if (!active) return;
+    arrlHtmlAudioRef.current = null;
+    try {
+      active.audio.onended = null;
+      active.audio.onerror = null;
+      active.audio.pause();
+    } catch {
+      // Ignore HTML audio cleanup errors
+    }
+    try {
+      URL.revokeObjectURL(active.url);
+    } catch {
+      // Ignore object URL revoke errors
+    }
+  }, []);
+  const primeSharedVoiceHtmlAudioFromGesture = useCallback(() => {
+    if (sharedVoiceHtmlAudioPrimedRef.current) return;
+    if (roamingHtmlAudioRef.current || arrlHtmlAudioRef.current) return;
+    const el = ensureSharedVoiceHtmlAudio();
+    if (!el) return;
+    const token = ++sharedVoicePrimeTokenRef.current;
+    try {
+      // Valid 10ms 8kHz mono PCM16 RIFF/WAVE silent buffer (spec-compliant 16-byte fmt chunk)
+      const silentBytes = new Uint8Array(44 + 160);
+      const dv = new DataView(silentBytes.buffer);
+      silentBytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      dv.setUint32(4, 36 + 160, true);
+      silentBytes.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8); // WAVEfmt 
+      dv.setUint32(16, 16, true); // PCM fmt chunk size
+      dv.setUint16(20, 1, true); // PCM
+      dv.setUint16(22, 1, true); // Mono
+      dv.setUint32(24, 8000, true); // Sample rate
+      dv.setUint32(28, 16000, true); // Byte rate
+      dv.setUint16(32, 2, true); // Block align
+      dv.setUint16(34, 16, true); // Bits per sample
+      silentBytes.set([0x64, 0x61, 0x74, 0x61], 36); // data
+      dv.setUint32(40, 160, true);
+      let bin = '';
+      for (let i = 0; i < silentBytes.length; i += 1) {
+        bin += String.fromCharCode(silentBytes[i]);
+      }
+      el.muted = true;
+      el.src = `data:audio/wav;base64,${btoa(bin)}`;
+      const p = el.play();
+      if (p && typeof p.then === 'function') {
+        void p
+          .then(() => {
+            if (
+              sharedVoicePrimeTokenRef.current === token &&
+              !roamingHtmlAudioRef.current &&
+              !arrlHtmlAudioRef.current
+            ) {
+              el.pause();
+              el.currentTime = 0;
+              el.muted = false;
+            }
+            sharedVoiceHtmlAudioPrimedRef.current = true;
+          })
+          .catch(() => {
+            if (sharedVoicePrimeTokenRef.current === token) {
+              el.muted = false;
+            }
+          });
+      } else {
+        el.muted = false;
+        sharedVoiceHtmlAudioPrimedRef.current = true;
+      }
+    } catch {
+      el.muted = false;
+    }
+  }, [ensureSharedVoiceHtmlAudio]);
+  const playArrlHtmlAudioFallback = useCallback(
+    async (wavBuffer: ArrayBuffer, gain: number, onEnded: () => void): Promise<boolean> => {
+      stopRoamingHtmlAudio();
+      stopArrlHtmlAudio();
+      sharedVoicePrimeTokenRef.current += 1;
+      const tryPlayElement = async (htmlAudio: HTMLAudioElement): Promise<boolean> => {
+        const blob = new Blob([wavBuffer.slice(0)], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        htmlAudio.muted = false;
+        htmlAudio.src = url;
+        htmlAudio.volume = Math.max(
+          0.7,
+          Math.min(1, (Math.max(40, afGainPctRef.current) / 100) * Math.min(1, gain * 0.92))
+        );
+        arrlHtmlAudioRef.current = { audio: htmlAudio, url };
+        htmlAudio.onended = () => {
+          stopArrlHtmlAudio();
+          onEnded();
+        };
+        htmlAudio.onerror = () => {
+          stopArrlHtmlAudio();
+          onEnded();
+        };
+        htmlAudio.load();
+        await htmlAudio.play();
+        sharedVoiceHtmlAudioPrimedRef.current = true;
+        return true;
+      };
+      const shared = ensureSharedVoiceHtmlAudio();
+      if (shared) {
+        try {
+          return await tryPlayElement(shared);
+        } catch {
+          stopArrlHtmlAudio();
+        }
+      }
+      try {
+        return await tryPlayElement(new Audio());
+      } catch {
+        stopArrlHtmlAudio();
+        return false;
+      }
+    },
+    [ensureSharedVoiceHtmlAudio, stopArrlHtmlAudio, stopRoamingHtmlAudio]
+  );
   const [noiseReductionPct, setNoiseReductionPct] = useState(48);
   const [notchPct, setNotchPct] = useState(20);
   const [noiseBlankerPct, setNoiseBlankerPct] = useState(0);
@@ -391,6 +596,7 @@ export default function App() {
   const audioEnabledRef = useRef(audioEnabled);
   audioEnabledRef.current = audioEnabled;
   const [audioRunning, setAudioRunning] = useState<boolean>(false);
+  const [audioGestureUnlocked, setAudioGestureUnlocked] = useState<boolean>(false);
   const audioUnlockedAtRef = useRef<number>(0);
   const prevAudioRunningRef = useRef<boolean>(false);
   const [isPoweredOn, setIsPoweredOn] = useState<boolean>(STARTUP_TRANSCEIVER_STATE.isPoweredOn);
@@ -486,13 +692,18 @@ export default function App() {
     computeHourlyPropagationSnapshot(Date.now())
   );
   const [isRefreshingHourlyProp, setIsRefreshingHourlyProp] = useState(false);
-  const [qsos, setQsos] = useState<QsoEntry[]>(() => loadLocalQsoLog());
+  const [qsos, setQsos] = useState<QsoEntry[]>(() => loadLocalQsoLog(logbookOwnerScope));
   const [showPropModal, setShowPropModal] = useState(false);
   const [showQsoModal, setShowQsoModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showLearnModal, setShowLearnModal] = useState(false);
   const [showCallsignModal, setShowCallsignModal] = useState(false);
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const locatingGpsRef = useRef(false);
+  const [gpsStatusMessage, setGpsStatusMessage] = useState<string | null>(null);
+  const [settingsGpsHint, setSettingsGpsHint] = useState<string | null>(null);
+  const [settingsSuggestedQth, setSettingsSuggestedQth] = useState<QthLocation | null>(null);
 
   // Beginner Learning Progress
   const [checklist, setChecklist] = useState({
@@ -547,6 +758,8 @@ export default function App() {
   antennaIdRef.current = antennaId;
   const rotorHeadingDegRef = useRef(rotorHeadingDeg);
   rotorHeadingDegRef.current = rotorHeadingDeg;
+  const txPowerWRef = useRef(txPowerW);
+  txPowerWRef.current = txPowerW;
   const rfGainPctRef = useRef(rfGainPct);
   rfGainPctRef.current = rfGainPct;
 
@@ -556,58 +769,68 @@ export default function App() {
   );
   const currentSwrRef = useRef(currentSwr);
   currentSwrRef.current = currentSwr;
+  const currentSwrBandRef = useRef<BandId>(activeBand);
+  currentSwrBandRef.current = activeBand;
 
-  // Evaluate connected users + live Roaming AI HF operator through real DR2W/VOACAP propagation & user antenna aim
+  // Evaluate connected users + all live simultaneous Roaming AI HF operators through real DR2W/VOACAP propagation & user antenna aim
   const evaluatedStations = useMemo(() => {
     const realStations: RemoteStation[] = remotePeers.filter((p) => p.id !== clientId && !p.isBeacon);
-    const roamingStationId = roamingAi?.station.id ?? null;
-    const combinedStations: RemoteStation[] = roamingAi
-      ? [
-          ...realStations,
-          {
-            ...roamingAi.station,
-            isTransmitting: roamingAi.station.isTransmitting || roamingAiSpeaking,
-          },
-        ]
-      : realStations;
+    const roamingStationsList: RemoteStation[] = [];
+    const seenOpIds = new Set<string>();
+    if (roamingAi) {
+      seenOpIds.add(roamingAi.operatorId);
+      roamingStationsList.push({
+        ...roamingAi.station,
+        isTransmitting: roamingAi.station.isTransmitting || roamingAiSpeaking,
+      });
+    }
+    for (const entry of roamingAiRoster) {
+      if (seenOpIds.has(entry.operatorId)) continue;
+      seenOpIds.add(entry.operatorId);
+      roamingStationsList.push({
+        ...entry.station,
+        isTransmitting: false,
+      });
+    }
+    const combinedStations: RemoteStation[] = [...realStations, ...roamingStationsList];
     return combinedStations.map((station) => ({
       station,
-      evalResult:
-        roamingStationId && station.id === roamingStationId
-          ? evaluateRoamingAiLink({
-              station,
-              userQth: qth,
-              rxBand: activeBand,
-              rxFrequencyHz: effectiveRxFreqHz,
-              rxMode: mode,
-              rxFilterWidthKhz: filterWidthKhz,
-              userAntennaId: antennaId,
-              userRotorHeadingDeg: rotorHeadingDeg,
-              userRfGainPct: rfGainPct,
-              userPowerW: txPowerW,
-              userSwr: station.band === activeBand ? currentSwr : undefined,
-              atuMatchFactor: station.band === activeBand ? atuMatchFactor : 0,
-              conditions: propagation,
-              sMeterDbPerStep,
-            }).rxEval
-          : evaluateRemoteSignal({
-              station,
-              rxQth: qth,
-              rxBand: activeBand,
-              rxFrequencyHz: effectiveRxFreqHz,
-              rxMode: mode,
-              rxFilterWidthKhz: filterWidthKhz,
-              rxAntennaId: antennaId,
-              rxRotorHeadingDeg: rotorHeadingDeg,
-              rxRfGainPct: rfGainPct,
-              rxSwr: station.band === activeBand ? currentSwr : undefined,
-              conditions: propagation,
-              sMeterDbPerStep,
-            }),
+      evalResult: isRoamingAiStationId(station.id)
+        ? evaluateRoamingAiLink({
+            station,
+            userQth: qth,
+            rxBand: activeBand,
+            rxFrequencyHz: effectiveRxFreqHz,
+            rxMode: mode,
+            rxFilterWidthKhz: filterWidthKhz,
+            userAntennaId: antennaId,
+            userRotorHeadingDeg: rotorHeadingDeg,
+            userRfGainPct: rfGainPct,
+            userPowerW: txPowerW,
+            userSwr: station.band === activeBand ? currentSwr : undefined,
+            atuMatchFactor: station.band === activeBand ? atuMatchFactor : 0,
+            conditions: propagation,
+            sMeterDbPerStep,
+          }).rxEval
+        : evaluateRemoteSignal({
+            station,
+            rxQth: qth,
+            rxBand: activeBand,
+            rxFrequencyHz: effectiveRxFreqHz,
+            rxMode: mode,
+            rxFilterWidthKhz: filterWidthKhz,
+            rxAntennaId: antennaId,
+            rxRotorHeadingDeg: rotorHeadingDeg,
+            rxRfGainPct: rfGainPct,
+            rxSwr: station.band === activeBand ? currentSwr : undefined,
+            conditions: propagation,
+            sMeterDbPerStep,
+          }),
     }));
   }, [
     remotePeers,
     roamingAi,
+    roamingAiRoster,
     roamingAiSpeaking,
     clientId,
     qth,
@@ -631,16 +854,30 @@ export default function App() {
   );
 
   const allGlobalStationsWithRoaming = useMemo(() => {
-    if (!roamingAi) return allGlobalStations;
-    const filtered = allGlobalStations.filter((st) => st.id !== roamingAi.station.id);
-    return [
-      {
+    const roamingEntries: RemoteStation[] = [];
+    const seenOpIds = new Set<string>();
+    const seenStationIds = new Set<string>();
+    if (roamingAi) {
+      seenOpIds.add(roamingAi.operatorId);
+      seenStationIds.add(roamingAi.station.id);
+      roamingEntries.push({
         ...roamingAi.station,
         isTransmitting: roamingAi.station.isTransmitting || roamingAiSpeaking,
-      },
-      ...filtered,
-    ];
-  }, [allGlobalStations, roamingAi, roamingAiSpeaking]);
+      });
+    }
+    for (const entry of roamingAiRoster) {
+      if (seenOpIds.has(entry.operatorId)) continue;
+      seenOpIds.add(entry.operatorId);
+      seenStationIds.add(entry.station.id);
+      roamingEntries.push({
+        ...entry.station,
+        isTransmitting: false,
+      });
+    }
+    if (roamingEntries.length === 0) return allGlobalStations;
+    const filtered = allGlobalStations.filter((st) => !seenStationIds.has(st.id) && !isRoamingAiStationId(st.id));
+    return [...roamingEntries, ...filtered];
+  }, [allGlobalStations, roamingAi, roamingAiRoster, roamingAiSpeaking]);
 
   const evaluatedStationsRef = useRef(evaluatedStations);
   evaluatedStationsRef.current = evaluatedStations;
@@ -959,7 +1196,11 @@ export default function App() {
           bestInPassband.station.mode === 'LSB' ||
           bestInPassband.station.mode === 'AM')
     ),
-    isAiVoiceActive: Boolean(bestInPassband && activeArrlNewsEval && bestInPassband.station.id === activeArrlNewsEval.station.id),
+    isAiVoiceActive: Boolean(
+      bestInPassband &&
+        ((activeArrlNewsEval && bestInPassband.station.id === activeArrlNewsEval.station.id) ||
+          (roamingAiSpeaking && roamingAi && bestInPassband.station.id === roamingAi.station.id))
+    ),
     freqOffsetHz: bestInPassband?.evalResult.freqOffsetHz ?? 0,
     filterWidthKhz,
     reliabilityPct: bestInPassband?.evalResult.reliabilityPct,
@@ -977,7 +1218,11 @@ export default function App() {
           bestInPassband.station.mode === 'LSB' ||
           bestInPassband.station.mode === 'AM')
     ),
-    isAiVoiceActive: Boolean(bestInPassband && activeArrlNewsEval && bestInPassband.station.id === activeArrlNewsEval.station.id),
+    isAiVoiceActive: Boolean(
+      bestInPassband &&
+        ((activeArrlNewsEval && bestInPassband.station.id === activeArrlNewsEval.station.id) ||
+          (roamingAiSpeaking && roamingAi && bestInPassband.station.id === roamingAi.station.id))
+    ),
     freqOffsetHz: bestInPassband?.evalResult.freqOffsetHz ?? 0,
     filterWidthKhz,
     reliabilityPct: bestInPassband?.evalResult.reliabilityPct,
@@ -1320,6 +1565,35 @@ export default function App() {
     message?: string;
   }>({ state: 'idle', band: null });
 
+  // Combined station list for Spectrum Scope & Waterfall: only renders human peers or AI stations
+  // that are actively transmitting / playing audio so quiet bands show pure noise floor.
+  const waterfallStations = useMemo(
+    () =>
+      buildActiveWaterfallStations({
+        evaluatedStations,
+        roamingAiStationId: roamingAi?.station.id ?? null,
+        roamingAiSpeaking,
+        roamingAiLinkEval: roamingAiLink?.rxEval ?? null,
+        voiceBeacons: arrlNewsBeaconEvals,
+        isPoweredOn,
+        isTransmitting,
+        audioEnabled,
+        playingVoiceBeaconBand: arrlNewsStatus.state === 'playing' ? arrlNewsStatus.band : null,
+      }),
+    [
+      evaluatedStations,
+      roamingAi,
+      roamingAiSpeaking,
+      roamingAiLink,
+      arrlNewsBeaconEvals,
+      isPoweredOn,
+      isTransmitting,
+      audioEnabled,
+      arrlNewsStatus.state,
+      arrlNewsStatus.band,
+    ]
+  );
+
   const activeArrlNewsEvalRef = useRef(activeArrlNewsEval);
   activeArrlNewsEvalRef.current = activeArrlNewsEval;
   const effectiveRxFreqHzRef = useRef(effectiveRxFreqHz);
@@ -1343,33 +1617,54 @@ export default function App() {
 
   const computeArrlVoiceGain = useCallback((evalItem: typeof activeArrlNewsEval): number => {
     if (!evalItem) return 0;
-    return computeArrlNewsRxGain({
+    const rawGain = computeArrlNewsRxGain({
       evalResult: evalItem.evalResult,
       swr: currentSwrRef.current,
       isResonant: isAntennaResonantRef.current,
     });
+    if (rawGain <= 0) return 0;
+    // Receiver AGC leveling: any copyable AI voice broadcast is clearly audible above ducked band static
+    return Number(Math.max(0.95, Math.min(2.0, 0.85 + rawGain * 1.05)).toFixed(4));
   }, []);
 
-  // Dynamically update AI voice strength & SSB detune as propagation, antenna, rotor aim, ATU/SWR, or VFO changes
+  // Dynamically update AI voice strength & SSB detune as propagation, antenna, rotor aim, ATU/SWR, AF Gain, or VFO changes
   useEffect(() => {
     if (!tunedArrlBand || !activeArrlNewsEval) return;
     if (voiceBulletinOwnerRef.current !== 'arrl') return;
     const gain = computeArrlVoiceGain(activeArrlNewsEval);
     if (gain <= 0) {
+      stopArrlHtmlAudio();
       audioEngineRef.current?.stopRxVoiceBulletin();
       voiceBulletinOwnerRef.current = null;
       return;
     }
     const freqOffsetHz = effectiveRxFreqHz - activeArrlNewsEval.station.frequencyHz;
     audioEngineRef.current?.setRxVoiceBulletinParams(gain, freqOffsetHz);
+    if (arrlHtmlAudioRef.current) {
+      arrlHtmlAudioRef.current.audio.volume = Math.max(
+        0.6,
+        Math.min(1, (Math.max(35, afGainPct) / 100) * Math.min(1, gain * 0.9))
+      );
+    }
   }, [
     tunedArrlBand,
     activeArrlNewsEval,
     effectiveRxFreqHz,
     currentSwr,
     isAntennaResonant,
+    afGainPct,
     computeArrlVoiceGain,
+    stopArrlHtmlAudio,
   ]);
+
+  // Stop ARRL/40m HTML5 fallback audio if rig powers off, transmits, or mutes, and clean up on unmount
+  useEffect(() => {
+    if (isTransmitting || !isPoweredOn || !audioEnabled) {
+      stopArrlHtmlAudio();
+    }
+  }, [isTransmitting, isPoweredOn, audioEnabled, stopArrlHtmlAudio]);
+
+  useEffect(() => () => stopArrlHtmlAudio(), [stopArrlHtmlAudio]);
 
   // Show propagation no-copy reason in tooltip when tuned onto 14.290 / 7.185 / 3.990 MHz while path is closed
   useEffect(() => {
@@ -1414,14 +1709,16 @@ export default function App() {
   useEffect(() => {
     if (!tunedArrlBand) {
       if (voiceBulletinOwnerRef.current === 'arrl') {
+        stopArrlHtmlAudio();
         audioEngineRef.current?.stopRxVoiceBulletin();
         voiceBulletinOwnerRef.current = null;
       }
       return;
     }
 
-    if (!audioRunning) {
+    if (!audioRunning && !audioGestureUnlocked) {
       if (voiceBulletinOwnerRef.current === 'arrl') {
+        stopArrlHtmlAudio();
         audioEngineRef.current?.stopRxVoiceBulletin();
         voiceBulletinOwnerRef.current = null;
       }
@@ -1525,33 +1822,66 @@ export default function App() {
         ? effectiveRxFreqHzRef.current - evalSnapshot.station.frequencyHz
         : 0;
 
+      if (!isTransmittingRef.current) {
+        audioEngineRef.current?.setAfGainPct(Math.max(35, afGainPctRef.current));
+        audioEngineRef.current?.setAudioEnabled(true);
+        audioEngineRef.current?.setTransmitting(false);
+      }
+      audioEngineRef.current?.stopMorseSequence();
+      stopNaturalVoiceSpeech();
+      stopRoamingHtmlAudio();
+      stopArrlHtmlAudio();
+      speakingRoamingKeyRef.current = null;
+      setRoamingAiSpeaking(false);
       voiceBulletinOwnerRef.current = 'arrl';
-      const started = await audioEngineRef.current?.playRxVoiceBulletin(
+      const on40mEnded = () => {
+        if (voiceBulletinOwnerRef.current === 'arrl') {
+          voiceBulletinOwnerRef.current = null;
+        }
+        if (cancelled) return;
+        ham40mTopicIndexRef.current = nextIdx;
+        replayTimer = window.setTimeout(() => {
+          if (!cancelled) {
+            setArrlReplayTick((t) => t + 1);
+          }
+        }, 1200);
+      };
+      let started = await audioEngineRef.current?.playRxVoiceBulletin(
         entry.wavBuffer,
         gain,
         freqOffsetHz,
-        () => {
-          if (voiceBulletinOwnerRef.current === 'arrl') {
-            voiceBulletinOwnerRef.current = null;
-          }
-          if (cancelled) return;
-          ham40mTopicIndexRef.current = nextIdx;
-          replayTimer = window.setTimeout(() => {
-            if (!cancelled) {
-              setArrlReplayTick((t) => t + 1);
-            }
-          }, 1200);
-        }
+        on40mEnded
       );
+      if (!started && !cancelled) {
+        await audioEngineRef.current?.unlockFromUserGesture();
+        if (!isTransmittingRef.current) {
+          audioEngineRef.current?.setAfGainPct(Math.max(35, afGainPctRef.current));
+          audioEngineRef.current?.setAudioEnabled(true);
+          audioEngineRef.current?.setTransmitting(false);
+        }
+        voiceBulletinOwnerRef.current = 'arrl';
+        started = await audioEngineRef.current?.playRxVoiceBulletin(
+          entry.wavBuffer,
+          gain,
+          freqOffsetHz,
+          on40mEnded
+        );
+      }
+      if (!started && !cancelled) {
+        voiceBulletinOwnerRef.current = 'arrl';
+        started = await playArrlHtmlAudioFallback(entry.wavBuffer, gain, on40mEnded);
+      }
 
       if (cancelled) return;
       if (started) {
+        pendingArrlReplayRef.current = false;
         setArrlNewsStatus({
           state: 'playing',
           band: '40m',
           message: `On Air: 40m QSO 7.185 LSB (Mark K2MRK & Elena G4ELN) · ${entry.topicTitle}`,
         });
       } else {
+        pendingArrlReplayRef.current = true;
         setArrlNewsStatus({
           state: 'idle',
           band: '40m',
@@ -1644,26 +1974,58 @@ export default function App() {
         ? effectiveRxFreqHzRef.current - evalSnapshot.station.frequencyHz
         : 0;
 
+      if (!isTransmittingRef.current) {
+        audioEngineRef.current?.setAfGainPct(Math.max(35, afGainPctRef.current));
+        audioEngineRef.current?.setAudioEnabled(true);
+        audioEngineRef.current?.setTransmitting(false);
+      }
+      audioEngineRef.current?.stopMorseSequence();
+      stopNaturalVoiceSpeech();
+      stopRoamingHtmlAudio();
+      stopArrlHtmlAudio();
+      speakingRoamingKeyRef.current = null;
+      setRoamingAiSpeaking(false);
       voiceBulletinOwnerRef.current = 'arrl';
-      const started = await audioEngineRef.current?.playRxVoiceBulletin(
+      const onArrlEnded = () => {
+        if (voiceBulletinOwnerRef.current === 'arrl') {
+          voiceBulletinOwnerRef.current = null;
+        }
+        if (cancelled) return;
+        replayTimer = window.setTimeout(() => {
+          if (!cancelled) {
+            setArrlReplayTick((t) => t + 1);
+          }
+        }, 4500);
+      };
+      let started = await audioEngineRef.current?.playRxVoiceBulletin(
         wavBuffer,
         gain,
         freqOffsetHz,
-        () => {
-          if (voiceBulletinOwnerRef.current === 'arrl') {
-            voiceBulletinOwnerRef.current = null;
-          }
-          if (cancelled) return;
-          replayTimer = window.setTimeout(() => {
-            if (!cancelled) {
-              setArrlReplayTick((t) => t + 1);
-            }
-          }, 4500);
-        }
+        onArrlEnded
       );
+      if (!started && !cancelled) {
+        await audioEngineRef.current?.unlockFromUserGesture();
+        if (!isTransmittingRef.current) {
+          audioEngineRef.current?.setAfGainPct(Math.max(35, afGainPctRef.current));
+          audioEngineRef.current?.setAudioEnabled(true);
+          audioEngineRef.current?.setTransmitting(false);
+        }
+        voiceBulletinOwnerRef.current = 'arrl';
+        started = await audioEngineRef.current?.playRxVoiceBulletin(
+          wavBuffer,
+          gain,
+          freqOffsetHz,
+          onArrlEnded
+        );
+      }
+      if (!started && !cancelled) {
+        voiceBulletinOwnerRef.current = 'arrl';
+        started = await playArrlHtmlAudioFallback(wavBuffer, gain, onArrlEnded);
+      }
 
       if (cancelled) return;
       if (started) {
+        pendingArrlReplayRef.current = false;
         const headlinePreview = headlines[0] ? ` · ${headlines[0]}` : '';
         const updatedSuffix = updatedUtc ? ` (${updatedUtc})` : '';
         setArrlNewsStatus({
@@ -1672,6 +2034,7 @@ export default function App() {
           message: `On Air: W1AW ARRL News ${newsBand === '20m' ? '14.290 USB' : '3.990 LSB'}${updatedSuffix}${headlinePreview}`,
         });
       } else {
+        pendingArrlReplayRef.current = true;
         setArrlNewsStatus({
           state: 'idle',
           band: newsBand,
@@ -1722,11 +2085,21 @@ export default function App() {
         window.clearTimeout(retryTimer);
       }
       if (voiceBulletinOwnerRef.current === 'arrl') {
+        stopArrlHtmlAudio();
         audioEngineRef.current?.stopRxVoiceBulletin();
         voiceBulletinOwnerRef.current = null;
       }
     };
-  }, [tunedArrlBand, audioRunning, arrlReplayTick, computeArrlVoiceGain]);
+  }, [
+    tunedArrlBand,
+    audioRunning,
+    audioGestureUnlocked,
+    arrlReplayTick,
+    computeArrlVoiceGain,
+    stopRoamingHtmlAudio,
+    stopArrlHtmlAudio,
+    playArrlHtmlAudioFallback,
+  ]);
 
   // Update CW Decoder when tuned onto a live CW station
   useEffect(() => {
@@ -1734,13 +2107,16 @@ export default function App() {
     setCwDecodedText(bestInPassband.station.cwText);
   }, [bestInPassband, cwDecodeEnabled]);
 
-  // Load initial QSO log (reconciling permanent local + server stores), DX Cluster spots, and hourly propagation sync
+  // Load and reconcile private per-user QSO logbook whenever station callsign or owner key updates
   useEffect(() => {
-    fetch('/api/qsos')
+    fetch('/api/qsos', {
+      headers: { 'X-Logbook-Owner': logbookOwnerSecret },
+      cache: 'no-store',
+    })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Failed to load QSOs'))))
       .then((data: { qsos?: QsoEntry[]; deletedIds?: string[] }) => {
-        const localQsos = loadLocalQsoLog();
-        const localDeletedIds = loadLocalDeletedQsoIds();
+        const localQsos = loadLocalQsoLog(logbookOwnerScope);
+        const localDeletedIds = loadLocalDeletedQsoIds(logbookOwnerScope);
         const serverQsos = Array.isArray(data.qsos) ? data.qsos : [];
         const serverDeletedIds = Array.isArray(data.deletedIds) ? data.deletedIds : [];
         const {
@@ -1755,14 +2131,17 @@ export default function App() {
           serverDeletedIds,
         });
 
-        saveLocalQsoLog(mergedQsos);
-        saveLocalDeletedQsoIds(mergedDeletedIds);
+        saveLocalQsoLog(mergedQsos, logbookOwnerScope);
+        saveLocalDeletedQsoIds(mergedDeletedIds, logbookOwnerScope);
         setQsos(mergedQsos);
 
         if (missingOnServer.length > 0 || deletedMissingOnServer.length > 0) {
           fetch('/api/qsos/sync', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Logbook-Owner': logbookOwnerSecret,
+            },
             body: JSON.stringify({
               qsos: missingOnServer,
               deletedIds: deletedMissingOnServer,
@@ -1771,9 +2150,12 @@ export default function App() {
         }
       })
       .catch(() => {
-        setQsos(loadLocalQsoLog());
+        setQsos(loadLocalQsoLog(logbookOwnerScope));
       });
+  }, [logbookOwnerSecret, logbookOwnerScope]);
 
+  // Initial DX Cluster and callsign directory load on mount
+  useEffect(() => {
     fetch('/api/cluster')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { spots?: DxClusterSpot[] } | null) => {
@@ -1878,7 +2260,8 @@ export default function App() {
     const tzEstimate = tz ? estimateQthFromTimeZone(tz) : null;
     if (tzEstimate) setQth(tzEstimate);
 
-    fetch('/api/geolocate')
+    const qs = tz ? `?tz=${encodeURIComponent(tz)}` : '';
+    fetch(`/api/geolocate${qs}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { qth?: QthLocation | null } | null) => {
         if (!cancelled && data?.qth) setQth(data.qth);
@@ -1889,8 +2272,9 @@ export default function App() {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           if (cancelled) return;
-          const lat = Number(pos.coords.latitude.toFixed(4));
-          const lon = Number(pos.coords.longitude.toFixed(4));
+          if (!Number.isFinite(pos.coords.latitude) || !Number.isFinite(pos.coords.longitude)) return;
+          const lat = Number(Math.max(-89.9, Math.min(89.9, pos.coords.latitude)).toFixed(4));
+          const lon = Number(Math.max(-180, Math.min(180, pos.coords.longitude)).toFixed(4));
           setQth({ lat, lon, grid: maidenheadFromLatLon(lat, lon) });
         },
         () => {},
@@ -2000,11 +2384,23 @@ export default function App() {
           if (Array.isArray(msg.clusterSpots)) {
             setClusterSpots(pruneExpiredClusterSpots(msg.clusterSpots as DxClusterSpot[]));
           }
-          if (msg.roamingAi && typeof msg.roamingAi === 'object') {
+          if (!roamingAiRef.current && msg.roamingAi && typeof msg.roamingAi === 'object') {
+            roamingAiRef.current = msg.roamingAi as RoamingAiState;
             setRoamingAi(msg.roamingAi as RoamingAiState);
           }
+          if (Array.isArray(msg.roamingStations)) {
+            const nextRoster = msg.roamingStations as RoamingAiState[];
+            roamingAiRosterRef.current = nextRoster;
+            setRoamingAiRoster(nextRoster);
+          }
         } else if (msg.type === 'roaming-ai:state' && msg.state && typeof msg.state === 'object') {
+          roamingAiRef.current = msg.state as RoamingAiState;
           setRoamingAi(msg.state as RoamingAiState);
+          if (Array.isArray(msg.roamingStations)) {
+            const nextRoster = msg.roamingStations as RoamingAiState[];
+            roamingAiRosterRef.current = nextRoster;
+            setRoamingAiRoster(nextRoster);
+          }
         } else if (msg.type === 'station:list' && Array.isArray(msg.stations)) {
           const nextStations = msg.stations as RemoteStation[];
           setRemotePeers(nextStations);
@@ -2092,13 +2488,13 @@ export default function App() {
           }
           setAdminNotice({
             id: `adm-${Date.now()}`,
-            fromAdmin: String(msg.fromAdmin ?? 'ZS1ROM'),
-            message: String(msg.message ?? 'Net Control ZS1ROM updated your station.'),
+            fromAdmin: String(msg.fromAdmin ?? 'ZS1AR'),
+            message: String(msg.message ?? 'Net Control ZS1AR updated your station.'),
             timestampUtc: String(msg.timestampUtc ?? nowUtcStamp()),
           });
         } else if (msg.type === 'admin:removed') {
           removedByAdmin = true;
-          setRemovedBanner(String(msg.reason ?? 'Disconnected from program by ZS1ROM Net Control.'));
+          setRemovedBanner(String(msg.reason ?? 'Disconnected from program by ZS1AR Net Control.'));
         } else if (msg.type === 'rf:activity') {
           if (!isPoweredOnRef.current || msg.band !== activeBandRef.current) return;
           const fromId = String(msg.fromId ?? 'peer');
@@ -2671,12 +3067,23 @@ export default function App() {
     // For browsers that pause Web Audio until the first user gesture, unlock synchronously on any interaction
     const unlock = (event: Event) => {
       if (!isPoweredOnRef.current || !audioEnabledRef.current) return;
+      setAudioGestureUnlocked(true);
+      primeSharedVoiceHtmlAudioFromGesture();
       const target = event.target as HTMLElement | null;
       // Power and Audio buttons perform their own synchronous unlock inside onClick without racing capture listeners
       if (target?.closest?.('[data-testid="audio-toggle-button"], [data-testid="power-button"]')) {
         return;
       }
       void engine.unlockFromUserGesture();
+      if (pendingArrlReplayRef.current) {
+        pendingArrlReplayRef.current = false;
+        setArrlReplayTick((t) => t + 1);
+      }
+      const pending = pendingRoamingAudioRef.current;
+      if (pending) {
+        pendingRoamingAudioRef.current = null;
+        void playRoamingAiAudioOverAirRef.current?.(pending.audioBase64, pending.cwReplyText, pending.meta);
+      }
     };
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible' && isPoweredOnRef.current && audioEnabledRef.current) {
@@ -2729,13 +3136,21 @@ export default function App() {
   }, []);
 
   const unlockRadioSpeakerFromGesture = useCallback(() => {
+    setAudioGestureUnlocked(true);
+    primeSharedVoiceHtmlAudioFromGesture();
     if (!audioEnabledRef.current) {
+      audioEnabledRef.current = true;
       setAudioEnabled(true);
+    }
+    if (afGainPctRef.current < 35) {
+      afGainPctRef.current = 68;
+      setAfGainPct(68);
+      audioEngineRef.current?.setAfGainPct(68);
     }
     audioEngineRef.current?.setAudioEnabled(true);
     audioEngineRef.current?.setTransmitting(false);
     void audioEngineRef.current?.unlockFromUserGesture();
-  }, []);
+  }, [primeSharedVoiceHtmlAudioFromGesture]);
 
   const startPttSpeechRecognition = useCallback(() => {
     pttSpeechTranscriptRef.current = '';
@@ -3022,10 +3437,11 @@ export default function App() {
       runningNow && !justUnlocked
     );
     if (action.shouldUnlock) {
+      primeSharedVoiceHtmlAudioFromGesture();
       void audioEngineRef.current?.unlockFromUserGesture();
     }
     setAudioEnabled(action.nextAudioEnabled);
-  }, []);
+  }, [primeSharedVoiceHtmlAudioFromGesture]);
 
   // Hard invariant: never allow microphone capture while in RX or powered off
   useEffect(() => {
@@ -3133,11 +3549,20 @@ export default function App() {
     if (!audioEnabledRef.current) {
       setAudioEnabled(true);
     }
+    primeSharedVoiceHtmlAudioFromGesture();
+    stopNaturalVoiceSpeech();
+    stopArrlHtmlAudio();
+    stopRoamingHtmlAudio();
+    audioEngineRef.current?.stopRxVoiceBulletin();
+    if (voiceBulletinOwnerRef.current === 'roaming-ai' || voiceBulletinOwnerRef.current === 'arrl') {
+      voiceBulletinOwnerRef.current = null;
+      speakingRoamingKeyRef.current = null;
+      setRoamingAiSpeaking(false);
+    }
     audioEngineRef.current?.ensureContext();
     void audioEngineRef.current?.unlockFromUserGesture();
     audioEngineRef.current?.setAudioEnabled(true);
     audioEngineRef.current?.setTransmitting(true);
-    stopNaturalVoiceSpeech();
     isTransmittingRef.current = true;
     setPttHeld(true);
     setPttLatched(nextState.pttLatched);
@@ -3175,7 +3600,15 @@ export default function App() {
     if (!shouldAutoStopModeAfterSingleTx(mode)) {
       void startMicCaptureForPtt(nextState.sessionId);
     }
-  }, [mode, callsign, startMicCaptureForPtt, startPttSpeechRecognition, clearDigitalTimers, finishFt8Transmission]);
+  }, [
+    mode,
+    callsign,
+    startMicCaptureForPtt,
+    startPttSpeechRecognition,
+    clearDigitalTimers,
+    finishFt8Transmission,
+    primeSharedVoiceHtmlAudioFromGesture,
+  ]);
 
   const handleTogglePttLatch = useCallback(() => {
     if (!isPoweredOnRef.current) return;
@@ -3193,11 +3626,20 @@ export default function App() {
       if (!audioEnabledRef.current) {
         setAudioEnabled(true);
       }
+      primeSharedVoiceHtmlAudioFromGesture();
+      stopNaturalVoiceSpeech();
+      stopArrlHtmlAudio();
+      stopRoamingHtmlAudio();
+      audioEngineRef.current?.stopRxVoiceBulletin();
+      if (voiceBulletinOwnerRef.current === 'roaming-ai' || voiceBulletinOwnerRef.current === 'arrl') {
+        voiceBulletinOwnerRef.current = null;
+        speakingRoamingKeyRef.current = null;
+        setRoamingAiSpeaking(false);
+      }
       audioEngineRef.current?.ensureContext();
       void audioEngineRef.current?.unlockFromUserGesture();
       audioEngineRef.current?.setAudioEnabled(true);
       audioEngineRef.current?.setTransmitting(true);
-      stopNaturalVoiceSpeech();
       isTransmittingRef.current = true;
       setIsTransmitting(true);
       setChecklist((c) => ({ ...c, transmittedOrCw: true }));
@@ -3265,6 +3707,7 @@ export default function App() {
     clearDigitalTimers,
     finishFt8Transmission,
     dispatchRoamingAiAfterPttRelease,
+    primeSharedVoiceHtmlAudioFromGesture,
   ]);
 
   // Global keyboard Hold-to-Talk + safety release on window pointerup/cancel/blur/visibilitychange/pagehide
@@ -3356,6 +3799,71 @@ export default function App() {
         setMode(spec.centerMhz < 10 ? 'LSB' : 'USB');
       }
       setChecklist((c) => ({ ...c, tunedBand: true }));
+
+      // If operator is idle (not in an active two-way QSO), ensure roaming AI is QRV on this band if propagation permits
+      const cur = roamingAiRef.current;
+      const inActiveQso =
+        cur?.status === 'in_qso' ||
+        (roamingAiHistoryRef.current.some((m) => m.role === 'user') &&
+          cur?.qsoStage !== 'sign_off' &&
+          cur?.qsoStage !== 'complete');
+      if (!inActiveQso && cur?.station.band !== bandId) {
+        const existingOnBand = roamingAiRosterRef.current.find((st) => st.station.band === bandId);
+        if (existingOnBand) {
+          fetch('/api/roaming-ai/focus', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              operatorId: existingOnBand.operatorId,
+              userQth: qthRef.current,
+              userAntennaId: antennaIdRef.current,
+              userPowerW: deliveredPowerWRef.current,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+              if (data?.roamingStations) {
+                roamingAiRosterRef.current = data.roamingStations;
+                setRoamingAiRoster(data.roamingStations);
+              }
+              if (data?.state && !roamingAiBusyRef.current) {
+                roamingAiRef.current = data.state;
+                setRoamingAi(data.state);
+                setRoamingAiHistory([]);
+                setRoamingAiReadyToLog(false);
+                setRoamingAiLastRst('');
+              }
+            })
+            .catch(() => {});
+        } else {
+          fetch('/api/roaming-ai/roam', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              band: bandId,
+              userQth: qthRef.current,
+              userAntennaId: antennaIdRef.current,
+              userRotorHeadingDeg: rotorHeadingDegRef.current,
+              userPowerW: deliveredPowerWRef.current,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+              if (data?.roamingStations) {
+                roamingAiRosterRef.current = data.roamingStations;
+                setRoamingAiRoster(data.roamingStations);
+              }
+              if (data?.state && !roamingAiBusyRef.current) {
+                roamingAiRef.current = data.state;
+                setRoamingAi(data.state);
+                setRoamingAiHistory([]);
+                setRoamingAiReadyToLog(false);
+                setRoamingAiLastRst('');
+              }
+            })
+            .catch(() => {});
+        }
+      }
     },
     [mode, setActiveFrequency]
   );
@@ -3491,17 +3999,21 @@ export default function App() {
   const handleTuneToFrequency = useCallback(
     (hz: number, nextMode?: RadioMode) => {
       const matchedBand = findBandForFrequency(hz);
+      const clampedHz = clampFrequencyToBand(hz, matchedBand.id);
       if (matchedBand.id !== activeBandRef.current) {
         setAtuMatchFactor(0);
       }
+      activeBandRef.current = matchedBand.id;
+      effectiveRxFreqHzRef.current = clampedHz + ritHz + clarifierHz + rttyFineRxOffsetHz;
       setActiveBand(matchedBand.id);
-      setActiveFrequency(hz, matchedBand.id);
+      setActiveFrequency(clampedHz, matchedBand.id);
       if (nextMode) {
+        modeRef.current = nextMode;
         handleSelectMode(nextMode);
       }
       setChecklist((c) => ({ ...c, tunedBand: true }));
     },
-    [setActiveFrequency, handleSelectMode]
+    [setActiveFrequency, handleSelectMode, ritHz, clarifierHz, rttyFineRxOffsetHz]
   );
 
   const handleSelectVfo = useCallback(
@@ -3546,15 +4058,16 @@ export default function App() {
 
   const handleSetRotorTarget = useCallback(
     (deg: number, immediate = false) => {
-      if (!getAntennaSpec(antennaId).isRotatable) return;
+      if (!getAntennaSpec(antennaIdRef.current).isRotatable) return;
       const wrapped = ((Math.round(deg) % 360) + 360) % 360;
       setRotorTargetDeg(wrapped);
       if (immediate) {
+        rotorHeadingDegRef.current = wrapped;
         setRotorHeadingDeg(wrapped);
       }
       setChecklist((c) => ({ ...c, rotatedAntenna: true }));
     },
-    [antennaId]
+    []
   );
 
   const handleTuneArrlBeacon = useCallback(
@@ -3576,13 +4089,19 @@ export default function App() {
 
       handleTuneToFrequency(targetBeacon.frequencyHz, targetBeacon.mode);
       if (evalEntry) {
-        handleSetRotorTarget(evalEntry.evalResult.bearingToTxDeg);
+        handleSetRotorTarget(evalEntry.evalResult.bearingToTxDeg, true);
       }
-      if (!audioEnabledRef.current) {
-        setAudioEnabled(true);
+      stopRoamingHtmlAudio();
+      if (afGainPctRef.current < 35) {
+        afGainPctRef.current = 68;
+        setAfGainPct(68);
+        audioEngineRef.current?.setAfGainPct(68);
       }
       if (isPoweredOn) {
-        void audioEngineRef.current?.unlockFromUserGesture();
+        unlockRadioSpeakerFromGesture();
+      } else if (!audioEnabledRef.current) {
+        audioEnabledRef.current = true;
+        setAudioEnabled(true);
       }
       if (alreadyOnChannel) {
         if (targetBand === '40m') {
@@ -3600,10 +4119,13 @@ export default function App() {
       handleTuneToFrequency,
       handleSetRotorTarget,
       isPoweredOn,
+      stopRoamingHtmlAudio,
+      unlockRadioSpeakerFromGesture,
     ]
   );
 
-  // Fetch initial Roaming AI state on mount and pre-warm browser natural speech voices
+  // Fetch initial Roaming AI state on mount (scoped to user's QTH & antenna for live DR2W band selection)
+  // and pre-warm browser natural speech voices
   useEffect(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -3612,15 +4134,39 @@ export default function App() {
         // Non-fatal
       }
     }
-    fetch('/api/roaming-ai/state')
+    const initQth = qthRef.current;
+    const params = new URLSearchParams({
+      lat: String(initQth.lat),
+      lon: String(initQth.lon),
+      grid: initQth.grid,
+      antennaId: antennaIdRef.current,
+      powerW: String(Math.round(deliveredPowerWRef.current)),
+      band: activeBandRef.current,
+    });
+    fetch(`/api/roaming-ai/state?${params.toString()}`)
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { state?: RoamingAiState } | null) => {
-        if (data?.state) setRoamingAi(data.state);
+      .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+        if (data?.state) {
+          roamingAiRef.current = data.state;
+          setRoamingAi(data.state);
+        }
+        if (Array.isArray(data?.roamingStations)) {
+          roamingAiRosterRef.current = data.roamingStations;
+          setRoamingAiRoster(data.roamingStations);
+        }
       })
       .catch(() => {});
     return () => {
       stopNaturalVoiceSpeech();
     };
+  }, []);
+
+  const clearLocalRoamingAiTx = useCallback(() => {
+    setRoamingAi((prev) =>
+      prev && prev.station.isTransmitting
+        ? { ...prev, station: { ...prev.station, isTransmitting: false } }
+        : prev
+    );
   }, []);
 
   const playRoamingAiAudioOverAir = useCallback(
@@ -3632,12 +4178,19 @@ export default function App() {
         state?: RoamingAiState;
         replyText?: string;
         modeOverride?: RadioMode;
-        audioSource?: 'gemini' | 'backup' | 'fallback';
+        audioSource?: 'neural' | 'gemini' | 'backup' | 'fallback';
+        audioMimeType?: string;
       }
     ) => {
       if (!isPoweredOnRef.current) return;
       if (!audioEnabledRef.current) {
+        audioEnabledRef.current = true;
         setAudioEnabled(true);
+      }
+      if (afGainPctRef.current < 35) {
+        afGainPctRef.current = 68;
+        setAfGainPct(68);
+        audioEngineRef.current?.setAfGainPct(68);
       }
       if (!isTransmittingRef.current) {
         audioEngineRef.current?.setAudioEnabled(true);
@@ -3651,8 +4204,8 @@ export default function App() {
         ? evaluateRoamingAiLink({
             station: currentRoaming.station,
             userQth: qth,
-            rxBand: activeBandRef.current,
-            rxFrequencyHz: effectiveRxFreqHzRef.current,
+            rxBand: currentRoaming.station.band,
+            rxFrequencyHz: currentRoaming.station.frequencyHz,
             rxMode: activeMode,
             rxFilterWidthKhz: filterWidthKhz,
             userAntennaId: antennaIdRef.current,
@@ -3660,32 +4213,40 @@ export default function App() {
             userRfGainPct: rfGainPctRef.current,
             userPowerW: deliveredPowerWRef.current,
             userSwr:
-              currentRoaming.station.band === activeBandRef.current ? currentSwrRef.current : undefined,
-            atuMatchFactor: currentRoaming.station.band === activeBandRef.current ? atuMatchFactor : 0,
+              currentRoaming.station.band === currentSwrBandRef.current ? currentSwrRef.current : undefined,
+            atuMatchFactor: currentRoaming.station.band === currentSwrBandRef.current ? atuMatchFactor : 0,
             conditions: propagationRef.current,
             sMeterDbPerStep,
           })
         : null;
 
       // Strictly bind Roaming AI RX audibility to user's antenna heading & live propagation
-      if (link && (!link.canUserHearAi || link.rxAudioGain <= 0)) {
+      const initialVoiceGain = computeRoamingVoiceOutputGain(link, true);
+      if (!link || !link.canUserHearAi || initialVoiceGain <= 0) {
         stopNaturalVoiceSpeech();
+        stopRoamingHtmlAudio();
         if (voiceBulletinOwnerRef.current === 'roaming-ai') {
           audioEngineRef.current?.stopRxVoiceBulletin();
           voiceBulletinOwnerRef.current = null;
         }
+        speakingRoamingKeyRef.current = null;
         setRoamingAiSpeaking(false);
-        if (link.noCopyReason) {
+        clearLocalRoamingAiTx();
+        if (link?.noCopyReason) {
           setRoamingAiError(link.noCopyReason);
         }
         return;
       }
 
-      const evalEntry = link ? { evalResult: link.rxEval } : null;
-      const rxAudioGain = link ? link.rxAudioGain : 0.72;
+      const evalEntry = { evalResult: link.rxEval };
+      const rxAudioGain = link.rxAudioGain;
       const snrFactor = Math.max(0.08, Math.min(1.0, rxAudioGain));
+      const roamingStationKey = currentRoaming
+        ? `${currentRoaming.station.callsign}:${currentRoaming.station.band}:${currentRoaming.station.frequencyHz}`
+        : null;
 
       if (activeMode === 'CW' && cwReplyText) {
+        speakingRoamingKeyRef.current = roamingStationKey;
         setRoamingAiSpeaking(true);
         audioEngineRef.current?.playMorseSequence(cwReplyText, cwWpm, 720, 0.28 * snrFactor, false);
         setCwFeed((prev) => [
@@ -3702,7 +4263,11 @@ export default function App() {
           ...prev.slice(0, 49),
         ]);
         const cwDur = Math.max(900, Math.min(12_000, morseDurationMs(cwReplyText, cwWpm)));
-        window.setTimeout(() => setRoamingAiSpeaking(false), cwDur);
+        window.setTimeout(() => {
+          speakingRoamingKeyRef.current = null;
+          setRoamingAiSpeaking(false);
+          clearLocalRoamingAiTx();
+        }, cwDur);
         return;
       }
 
@@ -3714,6 +4279,7 @@ export default function App() {
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 88);
+        speakingRoamingKeyRef.current = roamingStationKey;
         setRoamingAiSpeaking(true);
         if (isJtty) {
           const cfg = jttyConfigRef.current;
@@ -3732,7 +4298,11 @@ export default function App() {
             ...prev.slice(0, 49),
           ]);
           const dur = Math.max(900, Math.min(8000, jttyDurationMs(teleText, cfg)));
-          window.setTimeout(() => setRoamingAiSpeaking(false), dur);
+          window.setTimeout(() => {
+            speakingRoamingKeyRef.current = null;
+            setRoamingAiSpeaking(false);
+            clearLocalRoamingAiTx();
+          }, dur);
         } else {
           const cfg = rttyConfigRef.current;
           audioEngineRef.current?.playRttySequence(teleText, 0.24 * snrFactor, false, cfg);
@@ -3750,7 +4320,11 @@ export default function App() {
             ...prev.slice(0, 49),
           ]);
           const dur = Math.max(900, Math.min(8000, rttyDurationMs(teleText, cfg)));
-          window.setTimeout(() => setRoamingAiSpeaking(false), dur);
+          window.setTimeout(() => {
+            speakingRoamingKeyRef.current = null;
+            setRoamingAiSpeaking(false);
+            clearLocalRoamingAiTx();
+          }, dur);
         }
         return;
       }
@@ -3782,60 +4356,80 @@ export default function App() {
           direction: 'RX',
         };
         setFt8Log((prev) => [rxLine, ...prev.slice(0, 59)]);
+        speakingRoamingKeyRef.current = roamingStationKey;
         setRoamingAiSpeaking(true);
         const tones = encodeFt8Tones(ft8Msg);
         audioEngineRef.current?.playFt8Sequence(tones, audioFreqHz, 0.22 * snrFactor, false, false, () => {
+          speakingRoamingKeyRef.current = null;
           setRoamingAiSpeaking(false);
+          clearLocalRoamingAiTx();
         });
-        window.setTimeout(() => setRoamingAiSpeaking(false), FT8_TX_DURATION_MS + 300);
+        window.setTimeout(() => {
+          speakingRoamingKeyRef.current = null;
+          setRoamingAiSpeaking(false);
+          clearLocalRoamingAiTx();
+        }, FT8_TX_DURATION_MS + 300);
         return;
       }
 
       const onDone = () => {
+        roamingAudioGraceUntilMsRef.current = 0;
         if (voiceBulletinOwnerRef.current === 'roaming-ai') {
           voiceBulletinOwnerRef.current = null;
         }
+        speakingRoamingKeyRef.current = null;
         setRoamingAiSpeaking(false);
+        clearLocalRoamingAiTx();
       };
 
-      // When Gemini Neural TTS is rate-limited, prefer a strictly verified native natural human
-      // male/female browser neural voice (matching gender & accent) before falling back to server WAV.
-      if (
-        meta?.audioSource !== 'gemini' &&
-        meta?.replyText &&
-        currentRoaming &&
-        !isTransmittingRef.current
-      ) {
-        audioEngineRef.current?.stopRxVoiceBulletin();
-        voiceBulletinOwnerRef.current = 'roaming-ai';
-        setRoamingAiSpeaking(true);
-        const spokeNaturally = speakWithVerifiedNaturalVoice({
-          text: meta.replyText,
-          gender: currentRoaming.operatorGender,
-          accentLang: currentRoaming.accentLang,
-          operatorId: currentRoaming.operatorId,
-          volume: Math.max(0.08, Math.min(1, rxAudioGain * 0.96)),
-          onEnded: onDone,
-        });
-        if (spokeNaturally) {
-          return;
+      // Always silence any active CW/RTTY/FT8/SSTV oscillator tones before playing roaming AI speech
+      audioEngineRef.current?.stopMorseSequence();
+
+      // Always play server-rendered WAV voices (neural, gemini, or backup) directly through
+      // the transceiver RX Web Audio / HTML5 fallback chain. Only fall back to browser speechSynthesis
+      // when NO server audio buffer exists so iframe SpeechSynthesis never mutes audible server WAVs.
+      const hasServerAudio = Boolean(audioBase64) && meta?.audioSource !== 'fallback';
+      if (!hasServerAudio) {
+        if (meta?.replyText && currentRoaming && !isTransmittingRef.current) {
+          audioEngineRef.current?.stopRxVoiceBulletin();
+          voiceBulletinOwnerRef.current = 'roaming-ai';
+          speakingRoamingKeyRef.current = roamingStationKey;
+          setRoamingAiSpeaking(true);
+          const spokeNaturally = speakWithVerifiedNaturalVoice({
+            text: meta.replyText,
+            gender: currentRoaming.operatorGender,
+            accentLang: currentRoaming.accentLang,
+            operatorId: currentRoaming.operatorId,
+            volume: Math.max(0.45, Math.min(1, 0.35 + rxAudioGain * 0.7)),
+            onEnded: onDone,
+          });
+          if (spokeNaturally) {
+            return;
+          }
+          speakingRoamingKeyRef.current = null;
+          setRoamingAiSpeaking(false);
+          if (voiceBulletinOwnerRef.current === 'roaming-ai') {
+            voiceBulletinOwnerRef.current = null;
+          }
         }
-        setRoamingAiSpeaking(false);
-        if (voiceBulletinOwnerRef.current === 'roaming-ai') {
-          voiceBulletinOwnerRef.current = null;
-        }
+        setRoamingAiError('Operator voice audio unavailable — check browser audio permissions or press Hear CQ.');
+        return;
       }
 
-      if (!audioBase64) return;
       if (!isTransmittingRef.current) {
+        audioEngineRef.current?.setAfGainPct(Math.max(45, afGainPctRef.current));
         audioEngineRef.current?.setAudioEnabled(true);
         audioEngineRef.current?.setTransmitting(false);
       }
       stopNaturalVoiceSpeech();
+      stopArrlHtmlAudio();
+      stopRoamingHtmlAudio();
       const buf = decodeBase64ToArrayBufferGlobal(audioBase64);
+      speakingRoamingKeyRef.current = roamingStationKey;
       setRoamingAiSpeaking(true);
       voiceBulletinOwnerRef.current = 'roaming-ai';
-      const targetGain = Math.max(0.06, Math.min(1.05, rxAudioGain * 0.95));
+      // Realistic HF receiver audio scaling driven directly by antenna pattern & live propagation (no 20s lock so live rotor turns respond immediately)
+      const targetGain = initialVoiceGain;
       // Zero detune for Roaming AI speech so male & female vocal registers remain 100% authentic
       const targetOffset = 0;
       let started = await audioEngineRef.current?.playRxVoiceBulletin(
@@ -3848,6 +4442,7 @@ export default function App() {
         await new Promise((r) => window.setTimeout(r, 80));
         await audioEngineRef.current?.unlockFromUserGesture();
         if (!isTransmittingRef.current) {
+          audioEngineRef.current?.setAfGainPct(Math.max(45, afGainPctRef.current));
           audioEngineRef.current?.setAudioEnabled(true);
           audioEngineRef.current?.setTransmitting(false);
         }
@@ -3859,34 +4454,149 @@ export default function App() {
           onDone
         );
       }
+      // Bulletproof HTML5 Audio fallback (tries primed shared element, then fresh Audio instance)
+      if (!started && typeof window !== 'undefined' && typeof Audio !== 'undefined') {
+        sharedVoicePrimeTokenRef.current += 1;
+        const tryHtmlPlay = async (htmlAudio: HTMLAudioElement): Promise<boolean> => {
+          const blob = new Blob([buf.slice(0)], { type: meta?.audioMimeType || 'audio/wav' });
+          const url = URL.createObjectURL(blob);
+          htmlAudio.muted = false;
+          htmlAudio.src = url;
+          htmlAudio.volume = Math.max(
+            0.8,
+            Math.min(1, (Math.max(45, afGainPctRef.current) / 100) * Math.min(1, targetGain * 0.95))
+          );
+          roamingHtmlAudioRef.current = { audio: htmlAudio, url };
+          htmlAudio.onended = () => {
+            stopRoamingHtmlAudio();
+            onDone();
+          };
+          htmlAudio.onerror = () => {
+            stopRoamingHtmlAudio();
+            onDone();
+          };
+          htmlAudio.load();
+          await htmlAudio.play();
+          sharedVoiceHtmlAudioPrimedRef.current = true;
+          return true;
+        };
+        const sharedEl = ensureSharedVoiceHtmlAudio();
+        if (sharedEl) {
+          try {
+            started = await tryHtmlPlay(sharedEl);
+          } catch {
+            stopRoamingHtmlAudio();
+          }
+        }
+        if (!started) {
+          try {
+            started = await tryHtmlPlay(new Audio());
+          } catch {
+            stopRoamingHtmlAudio();
+          }
+        }
+      }
+      // Final last-resort browser neural voice fallback so laptop speaker still speaks if Web Audio + HTML5 Audio are blocked
+      if (!started && meta?.replyText && currentRoaming && !isTransmittingRef.current) {
+        const spokeNatural = speakWithVerifiedNaturalVoice({
+          text: meta.replyText,
+          gender: currentRoaming.operatorGender,
+          accentLang: currentRoaming.accentLang,
+          operatorId: currentRoaming.operatorId,
+          volume: Math.max(0.65, Math.min(1, (Math.max(40, afGainPctRef.current) / 100) * 0.95)),
+          onEnded: onDone,
+        });
+        if (spokeNatural) {
+          started = true;
+        }
+      }
       if (!started) {
         if (voiceBulletinOwnerRef.current === 'roaming-ai') {
           voiceBulletinOwnerRef.current = null;
         }
+        speakingRoamingKeyRef.current = null;
         setRoamingAiSpeaking(false);
+        clearLocalRoamingAiTx();
+        pendingRoamingAudioRef.current = { audioBase64, cwReplyText, meta };
+        setRoamingAiError('Browser paused speaker audio — click anywhere or press Hear CQ to hear the operator.');
+      } else {
+        pendingRoamingAudioRef.current = null;
       }
     },
-    [cwWpm, callsign, qth, filterWidthKhz, atuMatchFactor, sMeterDbPerStep]
+    [
+      cwWpm,
+      callsign,
+      qth,
+      filterWidthKhz,
+      atuMatchFactor,
+      sMeterDbPerStep,
+      ensureSharedVoiceHtmlAudio,
+      stopRoamingHtmlAudio,
+      stopArrlHtmlAudio,
+      clearLocalRoamingAiTx,
+    ]
   );
+  playRoamingAiAudioOverAirRef.current = playRoamingAiAudioOverAir;
 
-  // Dynamically fade or cut out live Roaming AI audio in real time as the user rotates their antenna or propagation changes
+  // Dynamically fade live Roaming AI audio in real time as the user rotates their antenna or propagation changes
   useEffect(() => {
     if (!roamingAiSpeaking || voiceBulletinOwnerRef.current !== 'roaming-ai') return;
-    if (!roamingAiLink || !roamingAiLink.canUserHearAi || roamingAiLink.rxAudioGain <= 0) {
-      stopNaturalVoiceSpeech();
-      audioEngineRef.current?.stopRxVoiceBulletin();
-      voiceBulletinOwnerRef.current = null;
-      setRoamingAiSpeaking(false);
-      if (roamingAiLink?.noCopyReason) {
-        setRoamingAiError(roamingAiLink.noCopyReason);
-      }
+    // Ignore transient React commit frames right after programmatic operator tune/summon/roam
+    if (Date.now() < roamingAudioGraceUntilMsRef.current) return;
+    // Ignore stale pre-update roamingAiLink belonging to a previous operator/band right after summon or roam
+    const currentKey = roamingAi
+      ? `${roamingAi.station.callsign}:${roamingAi.station.band}:${roamingAi.station.frequencyHz}`
+      : null;
+    if (speakingRoamingKeyRef.current && currentKey !== speakingRoamingKeyRef.current) {
       return;
     }
-    audioEngineRef.current?.setRxVoiceBulletinParams(
-      Math.max(0.06, Math.min(1.05, roamingAiLink.rxAudioGain * 0.95)),
-      0
+
+    // Determine target gain strictly from live antenna heading, tuned frequency, and propagation conditions:
+    // turning the antenna away into a null, closing propagation, or tuning off-frequency fades voice cleanly to 0
+    // while keeping HF band white noise alive, and turning back onto the bearing brings the voice right back up.
+    const passbandToleranceHz = Math.max(2800, (filterWidthKhz * 1000) / 2 + 800);
+    const onRoamingChannel = Boolean(
+      roamingAi &&
+        roamingAi.station.band === activeBand &&
+        Math.abs(roamingAi.station.frequencyHz - effectiveRxFreqHz) <= passbandToleranceHz
     );
-  }, [roamingAiSpeaking, roamingAiLink]);
+    const agcGain = computeRoamingVoiceOutputGain(roamingAiLink, onRoamingChannel);
+    const isLinkAudible = agcGain > 0;
+
+    audioEngineRef.current?.setRxVoiceBulletinParams(agcGain, 0);
+    if (roamingHtmlAudioRef.current) {
+      roamingHtmlAudioRef.current.audio.volume = isLinkAudible
+        ? Math.max(0.08, Math.min(1, (Math.max(45, afGainPct) / 100) * Math.min(1, agcGain * 0.95)))
+        : 0;
+    }
+
+    if (!isLinkAudible && onRoamingChannel && roamingAiLink?.noCopyReason) {
+      setRoamingAiError(roamingAiLink.noCopyReason);
+    }
+  }, [
+    roamingAiSpeaking,
+    roamingAi,
+    roamingAiLink,
+    activeBand,
+    effectiveRxFreqHz,
+    filterWidthKhz,
+    afGainPct,
+    stopRoamingHtmlAudio,
+  ]);
+
+  // Stop fallback HTML5 roaming audio if rig powers off, transmits, or mutes, and clean up on unmount
+  useEffect(() => {
+    if (isTransmitting || !isPoweredOn || !audioEnabled) {
+      stopRoamingHtmlAudio();
+      if (voiceBulletinOwnerRef.current === 'roaming-ai') {
+        audioEngineRef.current?.stopRxVoiceBulletin();
+        voiceBulletinOwnerRef.current = null;
+        setRoamingAiSpeaking(false);
+      }
+    }
+  }, [isTransmitting, isPoweredOn, audioEnabled, stopRoamingHtmlAudio]);
+
+  useEffect(() => () => stopRoamingHtmlAudio(), [stopRoamingHtmlAudio]);
 
   // Clear stale no-copy warning automatically once the user turns their beam onto the station and propagation is open
   useEffect(() => {
@@ -3902,9 +4612,14 @@ export default function App() {
       userAudioMimeType?: string;
       resetSession?: boolean;
       autoSummonToFreq?: boolean;
+      bandOverride?: BandId;
+      frequencyHzOverride?: number;
+      modeOverride?: RadioMode;
+      swrOverride?: number;
     }) => {
       if (!isPoweredOnRef.current) return;
       unlockRadioSpeakerFromGesture();
+      roamingAiBusyRef.current = true;
       setRoamingAiBusy(true);
       setRoamingAiError(null);
       try {
@@ -3914,7 +4629,25 @@ export default function App() {
           : null;
         const activeAntennaId = antennaIdRef.current;
         const activeAntennaSpec = getAntennaSpec(activeAntennaId);
+        const effectiveBand = params.bandOverride ?? activeBandRef.current;
+        const effectiveFrequencyHz = params.frequencyHzOverride ?? effectiveRxFreqHzRef.current;
+        const effectiveMode = params.modeOverride ?? modeRef.current;
+        const effectiveSwr = params.swrOverride ?? currentSwrRef.current;
 
+        const activeProp = propagationRef.current;
+        const propPayload: ClientPropagationOverride = {
+          sfi: activeProp.sfi,
+          ssn: activeProp.ssn,
+          kIndex: activeProp.kIndex,
+          aIndex: activeProp.aIndex,
+          utcHour: activeProp.utcHour,
+          auroraActive: activeProp.auroraActive,
+          sporadicE: activeProp.sporadicE,
+          greylineBoost: activeProp.greylineBoost,
+          presetName: activeProp.presetName,
+          sourceLabel: activeProp.sourceLabel,
+          useLiveDr2w: Boolean(activeProp.dr2wDataset),
+        };
         const resp = await fetch('/api/roaming-ai/qso-turn', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3924,15 +4657,17 @@ export default function App() {
             userMessage: params.userMessage,
             userAudioBase64: params.userAudioBase64,
             userAudioMimeType: params.userAudioMimeType,
-            band: activeBandRef.current,
-            frequencyHz: effectiveRxFreqHzRef.current,
-            mode: modeRef.current,
+            band: effectiveBand,
+            frequencyHz: effectiveFrequencyHz,
+            mode: effectiveMode,
             userPowerW: deliveredPowerWRef.current,
             userAntennaId: activeAntennaId,
             userRotorHeadingDeg: rotorHeadingDegRef.current,
-            userSwr: currentSwrRef.current,
+            userSwr: effectiveSwr,
+            atuMatchFactor: effectiveBand === currentSwrBandRef.current ? atuMatchFactor : 0,
             userAntennaName: activeAntennaSpec.name,
             snrDb: evalEntry?.evalResult.snrDb,
+            propagation: propPayload,
             resetSession: params.resetSession,
             autoSummonToFreq: params.autoSummonToFreq,
           }),
@@ -3943,7 +4678,25 @@ export default function App() {
         if (!resp.ok) {
           throw new Error(data.error || `Roaming AI QSO error (${resp.status})`);
         }
-        if (data.state) setRoamingAi(data.state);
+        if (data.state) {
+          roamingAiRef.current = data.state;
+          setRoamingAi(data.state);
+        }
+        if (Array.isArray(data.history) && data.history.length > 0) {
+          setRoamingAiHistory(data.history);
+        } else if (params.userMessage) {
+          setRoamingAiHistory((prev) => [
+            ...prev,
+            {
+              id: `tx-${Date.now()}`,
+              role: 'user',
+              callsign,
+              text: params.userMessage!,
+              stage: 'calling_cq',
+              timestampUtc: nowUtcStamp(),
+            },
+          ]);
+        }
         if (data.noCopy) {
           setRoamingAiError(
             data.noCopyReason ||
@@ -3954,37 +4707,53 @@ export default function App() {
         if (!data.replyText) {
           throw new Error(data.error || 'No reply received from roaming AI operator.');
         }
-        if (Array.isArray(data.history)) setRoamingAiHistory(data.history);
         if (data.rstGivenToUser) setRoamingAiLastRst(data.rstGivenToUser);
         if (data.operatorNotes) setRoamingAiLastNotes(data.operatorNotes);
         setRoamingAiReadyToLog(Boolean(data.readyToLog));
 
-        if (data.audioBase64 || data.cwReplyText || modeRef.current === 'FT8' || modeRef.current === 'RTTY') {
+        if (
+          data.audioBase64 ||
+          data.replyText ||
+          data.cwReplyText ||
+          effectiveMode === 'FT8' ||
+          effectiveMode === 'RTTY'
+        ) {
           void playRoamingAiAudioOverAir(data.audioBase64 ?? '', data.cwReplyText, {
             qsoStage: data.qsoStage,
             state: data.state,
             replyText: data.replyText,
+            modeOverride: effectiveMode,
             audioSource: data.audioSource,
+            audioMimeType: data.audioMimeType,
           });
         }
       } catch (err) {
         setRoamingAiError(err instanceof Error ? err.message : 'Unable to reach roaming AI operator.');
       } finally {
+        roamingAiBusyRef.current = false;
         setRoamingAiBusy(false);
       }
     },
-    [callsign, qth, playRoamingAiAudioOverAir, unlockRadioSpeakerFromGesture]
+    [callsign, qth, atuMatchFactor, playRoamingAiAudioOverAir, unlockRadioSpeakerFromGesture]
   );
   submitRoamingAiTurnRef.current = submitRoamingAiTurn;
 
   const handleHearRoamingAiCq = useCallback(
-    async (modeOverride?: RadioMode) => {
+    async (modeOverride?: RadioMode, stateOverride?: RoamingAiState) => {
       if (!isPoweredOnRef.current) return;
+      if (roamingAiCqInFlightRef.current) return;
       unlockRadioSpeakerFromGesture();
 
       // Strictly check current user antenna aim & propagation before playing CQ audio
-      const cur = roamingAiRef.current;
+      const cur = stateOverride ?? roamingAiRef.current;
       if (cur) {
+        const wasOffFreq =
+          cur.station.band !== activeBandRef.current ||
+          Math.abs(cur.station.frequencyHz - effectiveRxFreqHzRef.current) > 3000;
+        if (wasOffFreq) {
+          roamingAudioGraceUntilMsRef.current = Date.now() + 250;
+          handleTuneToFrequency(cur.station.frequencyHz, modeOverride ?? cur.station.mode);
+        }
         const preCheck = evaluateRoamingAiLink({
           station: cur.station,
           userQth: qth,
@@ -3996,8 +4765,8 @@ export default function App() {
           userRotorHeadingDeg: rotorHeadingDegRef.current,
           userRfGainPct: rfGainPctRef.current,
           userPowerW: deliveredPowerWRef.current,
-          userSwr: cur.station.band === activeBandRef.current ? currentSwrRef.current : undefined,
-          atuMatchFactor: cur.station.band === activeBandRef.current ? atuMatchFactor : 0,
+          userSwr: cur.station.band === currentSwrBandRef.current ? currentSwrRef.current : undefined,
+          atuMatchFactor: cur.station.band === currentSwrBandRef.current ? atuMatchFactor : 0,
           conditions: propagationRef.current,
           sMeterDbPerStep,
         });
@@ -4010,22 +4779,59 @@ export default function App() {
           );
           return;
         }
+        // Mark auto-CQ timestamp BEFORE fetch so the auto-CQ effect cannot collide during the network roundtrip
+        lastRoamingAutoCqRef.current = {
+          key: `${cur.operatorId}:${cur.station.band}:${cur.station.frequencyHz}`,
+          atMs: Date.now(),
+        };
       }
 
+      roamingAiCqInFlightRef.current = true;
+      roamingAiBusyRef.current = true;
       setRoamingAiBusy(true);
       setRoamingAiError(null);
       try {
-        const resp = await fetch('/api/roaming-ai/cq-audio');
+        const activeProp = propagationRef.current;
+        const cqParams = new URLSearchParams({
+          lat: String(qth.lat),
+          lon: String(qth.lon),
+          grid: qth.grid,
+          antennaId: antennaIdRef.current,
+          headingDeg: String(Math.round(rotorHeadingDegRef.current)),
+          powerW: String(Math.round(deliveredPowerWRef.current)),
+          swr: String(Number(currentSwrRef.current.toFixed(2))),
+          atuMatchFactor: String(Number(atuMatchFactor.toFixed(2))),
+          sfi: String(Math.round(activeProp.sfi)),
+          kIndex: String(Math.round(activeProp.kIndex)),
+          utcHour: String(activeProp.utcHour),
+          auroraActive: activeProp.auroraActive ? '1' : '0',
+          sporadicE: activeProp.sporadicE ? '1' : '0',
+          useLiveDr2w: activeProp.dr2wDataset ? '1' : '0',
+        });
+        if (cur?.operatorId) {
+          cqParams.set('operatorId', cur.operatorId);
+        }
+        const resp = await fetch(`/api/roaming-ai/cq-audio?${cqParams.toString()}`);
         const data = (await resp.json().catch(() => ({}))) as {
           text?: string;
           cwText?: string;
           audioBase64?: string;
-          audioSource?: 'gemini' | 'backup' | 'fallback';
+          audioMimeType?: string;
+          audioSource?: 'neural' | 'gemini' | 'backup' | 'fallback';
           state?: RoamingAiState;
+          noCopy?: boolean;
+          noCopyReason?: string;
           error?: string;
         };
         if (!resp.ok) throw new Error(data.error || 'Failed to play CQ call');
+        if (data.noCopy) {
+          setRoamingAiError(
+            data.noCopyReason || 'Cannot copy roaming operator — check antenna heading and band propagation.'
+          );
+          return;
+        }
         if (data.state) {
+          roamingAiRef.current = data.state;
           setRoamingAi(data.state);
           lastRoamingAutoCqRef.current = {
             key: `${data.state.operatorId}:${data.state.station.band}:${data.state.station.frequencyHz}`,
@@ -4054,39 +4860,125 @@ export default function App() {
         }
         await playRoamingAiAudioOverAir(data.audioBase64 ?? '', data.cwText, {
           qsoStage: 'calling_cq',
-          state: data.state,
+          state: data.state ?? cur ?? undefined,
           replyText: data.text,
           modeOverride: modeOverride ?? data.state?.station.mode,
           audioSource: data.audioSource,
+          audioMimeType: data.audioMimeType,
         });
       } catch (err) {
         setRoamingAiError(err instanceof Error ? err.message : 'Unable to play CQ call.');
       } finally {
+        roamingAiCqInFlightRef.current = false;
+        roamingAiBusyRef.current = false;
         setRoamingAiBusy(false);
       }
     },
-    [qth, filterWidthKhz, atuMatchFactor, sMeterDbPerStep, playRoamingAiAudioOverAir, unlockRadioSpeakerFromGesture]
+    [
+      qth,
+      filterWidthKhz,
+      atuMatchFactor,
+      sMeterDbPerStep,
+      handleTuneToFrequency,
+      handleSetRotorTarget,
+      playRoamingAiAudioOverAir,
+      unlockRadioSpeakerFromGesture,
+    ]
   );
 
-  // Automatically hear the Roaming AI operator calling CQ ONLY when tuned onto their frequency
+  // Automatically focus a simultaneous roaming AI operator when the user tunes directly onto their frequency
+  useEffect(() => {
+    if (!isPoweredOn || isTransmitting || roamingAiBusy || roamingAiSpeaking) return;
+    const isUserInActiveQso =
+      roamingAi?.status === 'in_qso' ||
+      (roamingAiHistory.some((m) => m.role === 'user') &&
+        roamingAi?.qsoStage !== 'sign_off' &&
+        roamingAi?.qsoStage !== 'complete');
+    if (isUserInActiveQso) return;
+
+    const passbandToleranceHz = Math.max(2500, (filterWidthKhz * 1000) / 2 + 800);
+    const matchedOther = roamingAiRoster.find(
+      (entry) =>
+        entry.operatorId !== roamingAi?.operatorId &&
+        entry.station.band === activeBand &&
+        Math.abs(entry.station.frequencyHz - effectiveRxFreqHz) <= passbandToleranceHz
+    );
+    if (!matchedOther) return;
+
+    const promoted: RoamingAiState = {
+      ...matchedOther,
+      station: {
+        ...matchedOther.station,
+        id: ROAMING_AI_STATION_ID,
+      },
+    };
+    roamingAiRef.current = promoted;
+    setRoamingAi(promoted);
+    setRoamingAiHistory([]);
+    setRoamingAiReadyToLog(false);
+    setRoamingAiLastRst('');
+    setRoamingAiError(null);
+    fetch('/api/roaming-ai/focus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        operatorId: matchedOther.operatorId,
+        userQth: qthRef.current,
+        userAntennaId: antennaIdRef.current,
+        userPowerW: deliveredPowerWRef.current,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+        if (Array.isArray(data?.roamingStations)) {
+          roamingAiRosterRef.current = data.roamingStations;
+          setRoamingAiRoster(data.roamingStations);
+        }
+        if (data?.state && !roamingAiBusyRef.current) {
+          roamingAiRef.current = data.state;
+          setRoamingAi(data.state);
+        }
+      })
+      .catch(() => {});
+  }, [
+    isPoweredOn,
+    isTransmitting,
+    roamingAi,
+    roamingAiRoster,
+    roamingAiHistory,
+    roamingAiBusy,
+    roamingAiSpeaking,
+    activeBand,
+    effectiveRxFreqHz,
+    filterWidthKhz,
+  ]);
+
+  // Automatically hear the Roaming AI operator calling CQ when tuned onto their frequency
   // AND live propagation + user's antenna direction actually permit copying them.
   useEffect(() => {
+    const isUserInActiveQso =
+      roamingAi?.status === 'in_qso' ||
+      (roamingAiHistory.some((m) => m.role === 'user') &&
+        roamingAi?.qsoStage !== 'sign_off' &&
+        roamingAi?.qsoStage !== 'complete');
+
     if (
       !isPoweredOn ||
-      !audioRunning ||
+      (!audioRunning && !audioGestureUnlocked) ||
       isTransmitting ||
       tunedArrlBand ||
       !roamingAi ||
       !roamingAiLink?.canUserHearAi ||
       roamingAiBusy ||
       roamingAiSpeaking ||
-      roamingAiHistory.length > 0
+      isUserInActiveQso
     ) {
       return;
     }
+    const passbandToleranceHz = Math.max(2500, (filterWidthKhz * 1000) / 2 + 800);
     const onRoamingFreq =
       roamingAi.station.band === activeBand &&
-      Math.abs(roamingAi.station.frequencyHz - effectiveRxFreqHz) <= 2500;
+      Math.abs(roamingAi.station.frequencyHz - effectiveRxFreqHz) <= passbandToleranceHz;
     if (!onRoamingFreq) return;
 
     const cqKey = `${roamingAi.operatorId}:${roamingAi.station.band}:${roamingAi.station.frequencyHz}`;
@@ -4094,25 +4986,32 @@ export default function App() {
     const delayMs =
       lastRoamingAutoCqRef.current.key === cqKey && elapsedSinceLast < 26_000
         ? Math.max(1200, 26_000 - elapsedSinceLast)
-        : 380;
+        : 120;
 
     const timer = window.setTimeout(() => {
+      const inQsoNow =
+        roamingAiRef.current?.status === 'in_qso' ||
+        (roamingAiHistoryRef.current.some((m) => m.role === 'user') &&
+          roamingAiRef.current?.qsoStage !== 'sign_off' &&
+          roamingAiRef.current?.qsoStage !== 'complete');
+
       if (
         !isPoweredOnRef.current ||
         isTransmittingRef.current ||
         tunedArrlBandRef.current ||
         roamingAiBusyRef.current ||
         roamingAiSpeakingRef.current ||
-        roamingAiHistoryRef.current.length > 0 ||
+        inQsoNow ||
         !roamingAiLinkRef.current?.canUserHearAi
       ) {
         return;
       }
       const cur = roamingAiRef.current;
+      const curToleranceHz = Math.max(2500, (filterWidthKhzRef.current * 1000) / 2 + 800);
       if (
         cur &&
         cur.station.band === activeBandRef.current &&
-        Math.abs(cur.station.frequencyHz - effectiveRxFreqHzRef.current) <= 2500
+        Math.abs(cur.station.frequencyHz - effectiveRxFreqHzRef.current) <= curToleranceHz
       ) {
         void handleHearRoamingAiCq(cur.station.mode);
       }
@@ -4122,23 +5021,66 @@ export default function App() {
   }, [
     isPoweredOn,
     audioRunning,
+    audioGestureUnlocked,
     isTransmitting,
     tunedArrlBand,
     roamingAi,
     roamingAiLink?.canUserHearAi,
     activeBand,
     effectiveRxFreqHz,
+    filterWidthKhz,
     roamingAiBusy,
     roamingAiSpeaking,
-    roamingAiHistory.length,
+    roamingAiHistory,
     handleHearRoamingAiCq,
+  ]);
+
+  const handleStopRoamingAiVoice = useCallback(() => {
+    stopNaturalVoiceSpeech();
+    stopRoamingHtmlAudio();
+    pendingRoamingAudioRef.current = null;
+    if (voiceBulletinOwnerRef.current === 'roaming-ai') {
+      audioEngineRef.current?.stopRxVoiceBulletin();
+      voiceBulletinOwnerRef.current = null;
+    }
+    speakingRoamingKeyRef.current = null;
+    setRoamingAiSpeaking(false);
+    clearLocalRoamingAiTx();
+  }, [stopRoamingHtmlAudio, clearLocalRoamingAiTx]);
+
+  const handleAimBeamToRoamingAi = useCallback(() => {
+    const current = roamingAiRef.current;
+    if (!current) return;
+    unlockRadioSpeakerFromGesture();
+    roamingAudioGraceUntilMsRef.current = Date.now() + 250;
+    const bearing = calculateBearingDeg(qth, current.station.qth);
+    handleSetRotorTarget(bearing, true);
+    setRoamingAiError(null);
+    if (isPoweredOnRef.current) {
+      if (
+        current.station.band !== activeBandRef.current ||
+        Math.abs(current.station.frequencyHz - effectiveRxFreqHzRef.current) > 3000
+      ) {
+        handleTuneToFrequency(current.station.frequencyHz, current.station.mode);
+      }
+      if (!roamingAiBusyRef.current && !roamingAiSpeakingRef.current && !roamingAiCqInFlightRef.current) {
+        void handleHearRoamingAiCq(current.station.mode, current);
+      }
+    }
+  }, [
+    qth,
+    handleSetRotorTarget,
+    handleTuneToFrequency,
+    handleHearRoamingAiCq,
+    unlockRadioSpeakerFromGesture,
   ]);
 
   const handleTuneToRoamingAi = useCallback(() => {
     const current = roamingAiRef.current;
     if (!current) return;
+    stopArrlHtmlAudio();
+    roamingAudioGraceUntilMsRef.current = Date.now() + 250;
     handleTuneToFrequency(current.station.frequencyHz, current.station.mode);
-    setActiveModuleTab('aiqso');
     if (isPoweredOn) {
       unlockRadioSpeakerFromGesture();
       const link = evaluateRoamingAiLink({
@@ -4157,8 +5099,8 @@ export default function App() {
       });
       if (link.canUserHearAi) {
         setRoamingAiError(null);
-        if (!roamingAiBusyRef.current && !roamingAiSpeakingRef.current) {
-          void handleHearRoamingAiCq(current.station.mode);
+        if (!roamingAiBusyRef.current && !roamingAiSpeakingRef.current && !roamingAiCqInFlightRef.current) {
+          void handleHearRoamingAiCq(current.station.mode, current);
         }
       } else {
         setRoamingAiError(
@@ -4171,43 +5113,90 @@ export default function App() {
     }
   }, [
     handleTuneToFrequency,
+    handleSetRotorTarget,
     qth,
     filterWidthKhz,
     sMeterDbPerStep,
     isPoweredOn,
     handleHearRoamingAiCq,
+    stopArrlHtmlAudio,
     unlockRadioSpeakerFromGesture,
   ]);
 
   const handleSummonRoamingAiHere = useCallback(async () => {
     unlockRadioSpeakerFromGesture();
+    stopNaturalVoiceSpeech();
+    stopArrlHtmlAudio();
+    stopRoamingHtmlAudio();
+    if (voiceBulletinOwnerRef.current === 'roaming-ai' || voiceBulletinOwnerRef.current === 'arrl') {
+      audioEngineRef.current?.stopRxVoiceBulletin();
+      voiceBulletinOwnerRef.current = null;
+    }
+    speakingRoamingKeyRef.current = null;
+    setRoamingAiSpeaking(false);
+    roamingAiBusyRef.current = true;
     setRoamingAiBusy(true);
     setRoamingAiError(null);
-    try {
-      const resp = await fetch('/api/roaming-ai/summon', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          band: activeBand,
-          frequencyHz: effectiveRxFreqHzRef.current,
-          mode,
-          userCallsign: callsign,
-          userQth: qth,
-          userAntennaId: antennaIdRef.current,
-          userRotorHeadingDeg: rotorHeadingDegRef.current,
-          userPowerW: deliveredPowerWRef.current,
-          userSwr: currentSwrRef.current,
-        }),
-      });
-      const data = (await resp.json().catch(() => ({}))) as {
-        state?: RoamingAiState;
-        reachable?: boolean;
-        noCopyReason?: string;
-        error?: string;
-      };
-      if (!resp.ok || !data.state) {
-        throw new Error(data.error || 'Could not call roaming AI here');
+    // Avoid colliding directly on fixed W1AW / 40m QSO broadcast channels when summoning an AI operator
+    let summonFreqHz = effectiveRxFreqHzRef.current;
+    for (const fixedHz of [
+      ARRL_NEWS_BEACON.frequencyHz,
+      ARRL_NEWS_BEACON_80M.frequencyHz,
+      HAM_QSO_40M_BEACON.frequencyHz,
+    ]) {
+      if (Math.abs(summonFreqHz - fixedHz) <= 2500) {
+        summonFreqHz = fixedHz - 5000;
+        break;
       }
+    }
+    try {
+      const requestSummon = async (headingDeg: number) => {
+        const activeProp = propagationRef.current;
+        const propPayload: ClientPropagationOverride = {
+          sfi: activeProp.sfi,
+          ssn: activeProp.ssn,
+          kIndex: activeProp.kIndex,
+          aIndex: activeProp.aIndex,
+          utcHour: activeProp.utcHour,
+          auroraActive: activeProp.auroraActive,
+          sporadicE: activeProp.sporadicE,
+          greylineBoost: activeProp.greylineBoost,
+          presetName: activeProp.presetName,
+          sourceLabel: activeProp.sourceLabel,
+          useLiveDr2w: Boolean(activeProp.dr2wDataset),
+        };
+        const resp = await fetch('/api/roaming-ai/summon', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            band: activeBand,
+            frequencyHz: summonFreqHz,
+            mode,
+            userCallsign: callsign,
+            userQth: qth,
+            userAntennaId: antennaIdRef.current,
+            userRotorHeadingDeg: headingDeg,
+            userPowerW: deliveredPowerWRef.current,
+            userSwr: currentSwrRef.current,
+            atuMatchFactor,
+            propagation: propPayload,
+          }),
+        });
+        const json = (await resp.json().catch(() => ({}))) as {
+          state?: RoamingAiState;
+          roamingStations?: RoamingAiState[];
+          reachable?: boolean;
+          noCopyReason?: string;
+          recommendedBearingDeg?: number;
+          error?: string;
+        };
+        if (!resp.ok || !json.state) {
+          throw new Error(json.error || 'Could not call roaming AI here');
+        }
+        return { ...json, state: json.state };
+      };
+
+      const data = await requestSummon(rotorHeadingDegRef.current);
       if (data.reachable === false) {
         setRoamingAiError(
           data.noCopyReason ||
@@ -4215,48 +5204,158 @@ export default function App() {
         );
         return;
       }
+      roamingAiRef.current = data.state;
       setRoamingAi(data.state);
+      if (Array.isArray(data.roamingStations)) {
+        roamingAiRosterRef.current = data.roamingStations;
+        setRoamingAiRoster(data.roamingStations);
+      }
       setRoamingAiHistory([]);
       setRoamingAiReadyToLog(false);
       setRoamingAiLastRst('');
+      roamingAudioGraceUntilMsRef.current = Date.now() + 250;
+      if (Math.abs(data.state.station.frequencyHz - effectiveRxFreqHzRef.current) > 2500) {
+        handleTuneToFrequency(data.state.station.frequencyHz, data.state.station.mode);
+      }
+      roamingAiBusyRef.current = false;
       setRoamingAiBusy(false);
       if (isPoweredOnRef.current) {
-        await handleHearRoamingAiCq(data.state.station.mode);
+        await handleHearRoamingAiCq(data.state.station.mode, data.state);
       }
       return;
     } catch (err) {
       setRoamingAiError(err instanceof Error ? err.message : 'Failed to call roaming AI.');
     } finally {
+      roamingAiBusyRef.current = false;
       setRoamingAiBusy(false);
     }
-  }, [activeBand, mode, callsign, qth, unlockRadioSpeakerFromGesture, handleHearRoamingAiCq]);
+  }, [
+    activeBand,
+    mode,
+    callsign,
+    qth,
+    atuMatchFactor,
+    handleTuneToFrequency,
+    handleSetRotorTarget,
+    stopArrlHtmlAudio,
+    stopRoamingHtmlAudio,
+    unlockRadioSpeakerFromGesture,
+    handleHearRoamingAiCq,
+  ]);
 
-  const handleRoamAiNextBand = useCallback(async () => {
-    setRoamingAiBusy(true);
-    setRoamingAiError(null);
-    try {
-      const resp = await fetch('/api/roaming-ai/roam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userQth: qth,
-          userAntennaId: antennaIdRef.current,
-          userRotorHeadingDeg: rotorHeadingDegRef.current,
-        }),
-      });
-      const data = (await resp.json().catch(() => ({}))) as { state?: RoamingAiState; error?: string };
-      if (resp.ok && data.state) {
+  const handleRoamToOperatorOrNext = useCallback(
+    async (operatorId?: string) => {
+      unlockRadioSpeakerFromGesture();
+      handleStopRoamingAiVoice();
+      roamingAiBusyRef.current = true;
+      setRoamingAiBusy(true);
+      setRoamingAiError(null);
+      try {
+        const activeProp = propagationRef.current;
+        const propPayload: ClientPropagationOverride = {
+          sfi: activeProp.sfi,
+          ssn: activeProp.ssn,
+          kIndex: activeProp.kIndex,
+          aIndex: activeProp.aIndex,
+          utcHour: activeProp.utcHour,
+          auroraActive: activeProp.auroraActive,
+          sporadicE: activeProp.sporadicE,
+          greylineBoost: activeProp.greylineBoost,
+          presetName: activeProp.presetName,
+          sourceLabel: activeProp.sourceLabel,
+          useLiveDr2w: Boolean(activeProp.dr2wDataset),
+        };
+        const resp = await fetch('/api/roaming-ai/roam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(operatorId ? { operatorId } : {}),
+            userQth: qth,
+            userAntennaId: antennaIdRef.current,
+            userRotorHeadingDeg: rotorHeadingDegRef.current,
+            userPowerW: deliveredPowerWRef.current,
+            propagation: propPayload,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          state?: RoamingAiState;
+          roamingStations?: RoamingAiState[];
+          error?: string;
+        };
+        if (!resp.ok || !data.state) {
+          throw new Error(data.error || 'Failed to roam to AI operator.');
+        }
+        roamingAiRef.current = data.state;
         setRoamingAi(data.state);
+        if (Array.isArray(data.roamingStations)) {
+          roamingAiRosterRef.current = data.roamingStations;
+          setRoamingAiRoster(data.roamingStations);
+        }
         setRoamingAiHistory([]);
         setRoamingAiReadyToLog(false);
         setRoamingAiLastRst('');
+        roamingAudioGraceUntilMsRef.current = Date.now() + 250;
+        handleTuneToFrequency(data.state.station.frequencyHz, data.state.station.mode);
+        roamingAiBusyRef.current = false;
+        setRoamingAiBusy(false);
+        // Strictly respect the user's current antenna heading & live propagation — never auto-rotate the beam
+        if (isPoweredOnRef.current) {
+          const roamLink = evaluateRoamingAiLink({
+            station: data.state.station,
+            userQth: qth,
+            rxBand: data.state.station.band,
+            rxFrequencyHz: data.state.station.frequencyHz,
+            rxMode: data.state.station.mode,
+            rxFilterWidthKhz: filterWidthKhz,
+            userAntennaId: antennaIdRef.current,
+            userRotorHeadingDeg: rotorHeadingDegRef.current,
+            userRfGainPct: rfGainPctRef.current,
+            userPowerW: deliveredPowerWRef.current,
+            conditions: propagationRef.current,
+            sMeterDbPerStep,
+          });
+          if (roamLink.canUserHearAi) {
+            await handleHearRoamingAiCq(data.state.station.mode, data.state);
+          } else {
+            setRoamingAiError(
+              roamLink.noCopyReason ||
+                `Tuned to ${data.state.station.callsign} — rotate your antenna toward ${Math.round(
+                  roamLink.bearingToAiDeg
+                )}° or check band propagation.`
+            );
+          }
+        }
+      } catch (err) {
+        setRoamingAiError(err instanceof Error ? err.message : 'Unable to reach AI operator.');
+      } finally {
+        roamingAiBusyRef.current = false;
+        setRoamingAiBusy(false);
       }
-    } finally {
-      setRoamingAiBusy(false);
-    }
-  }, [qth]);
+    },
+    [
+      qth,
+      filterWidthKhz,
+      sMeterDbPerStep,
+      handleStopRoamingAiVoice,
+      handleTuneToFrequency,
+      handleHearRoamingAiCq,
+      unlockRadioSpeakerFromGesture,
+    ]
+  );
+
+  const handleRoamAiNextBand = useCallback(async () => {
+    await handleRoamToOperatorOrNext();
+  }, [handleRoamToOperatorOrNext]);
+
+  const handleSelectRoamingOperator = useCallback(
+    async (operatorId: string) => {
+      await handleRoamToOperatorOrNext(operatorId);
+    },
+    [handleRoamToOperatorOrNext]
+  );
 
   const handleResetRoamingAiQso = useCallback(async () => {
+    handleStopRoamingAiVoice();
     setRoamingAiHistory([]);
     setRoamingAiReadyToLog(false);
     setRoamingAiLastRst('');
@@ -4268,40 +5367,81 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userCallsign: callsign }),
       });
-      const data = (await resp.json().catch(() => ({}))) as { state?: RoamingAiState };
-      if (resp.ok && data.state) setRoamingAi(data.state);
+      const data = (await resp.json().catch(() => ({}))) as {
+        state?: RoamingAiState;
+        roamingStations?: RoamingAiState[];
+      };
+      if (resp.ok && data.state) {
+        roamingAiRef.current = data.state;
+        setRoamingAi(data.state);
+      }
+      if (resp.ok && Array.isArray(data.roamingStations)) {
+        roamingAiRosterRef.current = data.roamingStations;
+        setRoamingAiRoster(data.roamingStations);
+      }
     } catch {
       // Non-fatal
     }
-  }, [callsign]);
+  }, [callsign, handleStopRoamingAiVoice]);
 
-  const handleLocateMe = useCallback(() => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setShowSettingsModal(true);
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(4));
-        const lon = Number(pos.coords.longitude.toFixed(4));
-        const nextQth: QthLocation = { lat, lon, grid: maidenheadFromLatLon(lat, lon) };
-        setQth(nextQth);
+  const syncRoamingAiForQth = useCallback((nextQth: QthLocation) => {
+    if (roamingAiBusyRef.current || roamingAiHistoryRef.current.length > 0) return;
+    const params = new URLSearchParams({
+      lat: String(nextQth.lat),
+      lon: String(nextQth.lon),
+      grid: nextQth.grid,
+      antennaId: antennaIdRef.current,
+      powerW: String(txPowerWRef.current),
+      band: activeBandRef.current,
+    });
+    fetch(`/api/roaming-ai/state?${params.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+        if (Array.isArray(data?.roamingStations)) {
+          roamingAiRosterRef.current = data.roamingStations;
+          setRoamingAiRoster(data.roamingStations);
+        }
+        if (data?.state && !roamingAiBusyRef.current && roamingAiHistoryRef.current.length === 0) {
+          roamingAiRef.current = data.state;
+          setRoamingAi(data.state);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleLocateMe = useCallback(async () => {
+    if (locatingGpsRef.current) return;
+    locatingGpsRef.current = true;
+    setIsLocatingGps(true);
+    setGpsStatusMessage('Locating station QTH...');
+    try {
+      const res = await locateOperatorQth();
+      setGpsStatusMessage(res.statusText);
+      if (res.ok && res.qth) {
+        setQth(res.qth);
         saveStationProfile({
           callsign,
           callsignPermanent,
-          qth: nextQth,
+          qth: res.qth,
           qthExplicit: true,
           txPowerW,
           powerVersion: 2,
           compressionPct,
+          sMeterDbPerStep,
         });
-      },
-      () => {
-        setShowSettingsModal(true);
-      },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
-    );
-  }, [callsign, callsignPermanent, txPowerW, compressionPct]);
+        setSettingsGpsHint(null);
+        setSettingsSuggestedQth(null);
+        syncRoamingAiForQth(res.qth);
+        return;
+      }
+      setSettingsSuggestedQth(res.qth ?? null);
+      setSettingsGpsHint(res.statusText);
+      setShowSettingsModal(true);
+    } finally {
+      locatingGpsRef.current = false;
+      setIsLocatingGps(false);
+    }
+  }, [callsign, callsignPermanent, txPowerW, compressionPct, sMeterDbPerStep, syncRoamingAiForQth]);
 
   const handleRunAtuTune = useCallback(() => {
     if (!isPoweredOnRef.current || isTuningAtu) return;
@@ -4829,19 +5969,77 @@ export default function App() {
 
   const handleJoinAndTuneStation = useCallback(
     (station: RemoteStation) => {
+      unlockRadioSpeakerFromGesture();
       setServerId(station.serverId);
       setGroupId(station.groupId);
+      activeBandRef.current = station.band;
+      modeRef.current = station.mode;
+      effectiveRxFreqHzRef.current = station.frequencyHz + ritHz + clarifierHz + rttyFineRxOffsetHz;
       setActiveBand(station.band);
       setActiveFrequency(station.frequencyHz, station.band);
       handleSelectMode(station.mode);
       const bearing = calculateBearingDeg(qth, station.qth);
-      if (getAntennaSpec(antennaId).isRotatable) {
-        setRotorTargetDeg(bearing);
+      if (getAntennaSpec(antennaIdRef.current).isRotatable) {
+        handleSetRotorTarget(bearing, true);
+      }
+      if (isRoamingAiStationId(station.id)) {
+        roamingAudioGraceUntilMsRef.current = Date.now() + 250;
+        setRoamingAiError(null);
+        const targetEntry = roamingAiRosterRef.current.find(
+          (entry) =>
+            entry.station.id === station.id ||
+            entry.station.callsign === station.callsign
+        );
+        if (targetEntry && targetEntry.operatorId !== roamingAiRef.current?.operatorId) {
+          const promoted: RoamingAiState = {
+            ...targetEntry,
+            station: {
+              ...targetEntry.station,
+              id: ROAMING_AI_STATION_ID,
+            },
+          };
+          roamingAiRef.current = promoted;
+          setRoamingAi(promoted);
+          setRoamingAiHistory([]);
+          setRoamingAiReadyToLog(false);
+          setRoamingAiLastRst('');
+          fetch('/api/roaming-ai/focus', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              operatorId: targetEntry.operatorId,
+              userQth: qthRef.current,
+              userAntennaId: antennaIdRef.current,
+              userPowerW: deliveredPowerWRef.current,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { state?: RoamingAiState; roamingStations?: RoamingAiState[] } | null) => {
+              if (Array.isArray(data?.roamingStations)) {
+                roamingAiRosterRef.current = data.roamingStations;
+                setRoamingAiRoster(data.roamingStations);
+              }
+              if (data?.state && !roamingAiBusyRef.current) {
+                roamingAiRef.current = data.state;
+                setRoamingAi(data.state);
+              }
+            })
+            .catch(() => {});
+        }
       }
       setActiveModuleTab('waterfall');
       setChecklist((c) => ({ ...c, tunedBand: true, rotatedAntenna: true }));
     },
-    [qth, antennaId, setActiveFrequency, handleSelectMode]
+    [
+      qth,
+      ritHz,
+      clarifierHz,
+      rttyFineRxOffsetHz,
+      setActiveFrequency,
+      handleSelectMode,
+      handleSetRotorTarget,
+      unlockRadioSpeakerFromGesture,
+    ]
   );
 
   const handlePostClusterSpot = useCallback(
@@ -4974,27 +6172,30 @@ export default function App() {
       notes: (entry.notes || '').trim(),
     };
 
-    const nextLocal = persistAddedLocalQso(localEntry);
+    const nextLocal = persistAddedLocalQso(localEntry, logbookOwnerScope);
     setQsos(nextLocal);
     setChecklist((c) => ({ ...c, loggedQso: true }));
 
     try {
       const res = await fetch('/api/qsos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Logbook-Owner': logbookOwnerSecret,
+        },
         body: JSON.stringify(localEntry),
       });
       if (res.ok) {
         const data = (await res.json()) as { qso?: QsoEntry };
         if (data.qso) {
-          const synced = persistAddedLocalQso(data.qso);
+          const synced = persistAddedLocalQso(data.qso, logbookOwnerScope);
           setQsos(synced);
         }
       }
     } catch {
       // Entry is already saved permanently in localStorage and will sync to server automatically
     }
-  }, []);
+  }, [logbookOwnerScope, logbookOwnerSecret]);
 
   const handleLogRoamingAiQso = useCallback(() => {
     const current = roamingAiRef.current;
@@ -5027,16 +6228,33 @@ export default function App() {
     setShowQsoModal(true);
   }, [mode, roamingAiEvalEntry, roamingAiLastRst, roamingAiLastNotes, deliveredPowerW, handleAddQso]);
 
-  const handleDeleteQso = useCallback(async (id: string) => {
-    const { qsos: nextLocal } = persistRemovedLocalQso(id);
-    setQsos(nextLocal);
+  const handleDeleteQso = useCallback(
+    async (id: string) => {
+      const { qsos: nextLocal } = persistRemovedLocalQso(id, logbookOwnerScope);
+      setQsos(nextLocal);
 
-    try {
-      await fetch(`/api/qsos/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    } catch {
-      // Manual deletion tombstone is already saved locally and will sync to server automatically
-    }
-  }, []);
+      try {
+        await fetch(`/api/qsos/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: { 'X-Logbook-Owner': logbookOwnerSecret },
+        });
+      } catch {
+        // Manual deletion tombstone is already saved locally and will sync to server automatically
+      }
+    },
+    [logbookOwnerScope, logbookOwnerSecret]
+  );
+
+  const handleRestoreLogbookSecret = useCallback(
+    (newSecret: string): boolean => {
+      const ok = setCustomLogbookOwnerSecret(newSecret, callsign);
+      if (ok) {
+        setLogbookSecretVersion((v) => v + 1);
+      }
+      return ok;
+    },
+    [callsign]
+  );
 
   const chassisRef = useRef<HTMLDivElement | null>(null);
   const [isInstalledStandalone, setIsInstalledStandalone] = useState<boolean>(() =>
@@ -5289,7 +6507,12 @@ export default function App() {
               txPowerW={effectivePropPowerW}
               bandConditionsByBand={bandConditionsByBand}
               onLocateMe={handleLocateMe}
-              onOpenSettings={() => setShowSettingsModal(true)}
+              isLocatingGps={isLocatingGps}
+              onOpenSettings={() => {
+                setSettingsGpsHint(null);
+                setSettingsSuggestedQth(null);
+                setShowSettingsModal(true);
+              }}
             />
 
             {/* Center Column: 5 Old-School S-Meters, VFO Deck, Group Switcher */}
@@ -5471,6 +6694,7 @@ export default function App() {
                 mode={mode}
                 teleprinterVariant={teleprinterVariant}
                 stations={evaluatedStations}
+                waterfallStations={waterfallStations}
                 signalBurstsRef={signalBurstsRef}
                 allGlobalStations={allGlobalStationsWithRoaming}
                 spanKhz={spanKhz}
@@ -5567,9 +6791,12 @@ export default function App() {
                 roamingAiLastNotes={roamingAiLastNotes}
                 roamingAiError={roamingAiError}
                 onTuneToRoamingAi={handleTuneToRoamingAi}
+                onAimBeamToRoamingAi={handleAimBeamToRoamingAi}
                 onSummonRoamingAiHere={() => void handleSummonRoamingAiHere()}
                 onRoamAiNextBand={() => void handleRoamAiNextBand()}
                 onHearRoamingAiCq={() => void handleHearRoamingAiCq()}
+                onStopRoamingAiVoice={handleStopRoamingAiVoice}
+                onSelectRoamingOperator={(opId) => void handleSelectRoamingOperator(opId)}
                 onResetRoamingAiQso={() => void handleResetRoamingAiQso()}
                 onSendRoamingAiMessage={(msg) => {
                   const cur = roamingAiRef.current;
@@ -5579,6 +6806,20 @@ export default function App() {
                       Math.abs(cur.station.frequencyHz - effectiveRxFreqHzRef.current) > 3500)
                   ) {
                     handleTuneToFrequency(cur.station.frequencyHz, cur.station.mode);
+                    const bandSwr = computeSwr(
+                      antennaIdRef.current,
+                      cur.station.band,
+                      0,
+                      cur.station.frequencyHz
+                    );
+                    void submitRoamingAiTurn({
+                      userMessage: msg,
+                      bandOverride: cur.station.band,
+                      frequencyHzOverride: cur.station.frequencyHz,
+                      modeOverride: cur.station.mode,
+                      swrOverride: bandSwr,
+                    });
+                    return;
                   }
                   void submitRoamingAiTurn({ userMessage: msg });
                 }}
@@ -5607,7 +6848,13 @@ export default function App() {
                 arrlNewsStatus={arrlNewsStatus}
                 isRotatable={getAntennaSpec(antennaId).isRotatable}
                 onLocateMe={handleLocateMe}
-                onOpenSettings={() => setShowSettingsModal(true)}
+                isLocatingGps={isLocatingGps}
+                gpsStatusMessage={gpsStatusMessage}
+                onOpenSettings={() => {
+                  setSettingsGpsHint(null);
+                  setSettingsSuggestedQth(null);
+                  setShowSettingsModal(true);
+                }}
                 onOpenPropagation={() => {
                   setShowPropModal(true);
                   setChecklist((c) => ({ ...c, checkedPropagation: true }));
@@ -5699,6 +6946,9 @@ export default function App() {
       <QsoLogModal
         open={showQsoModal}
         qsos={qsos}
+        stationCallsign={callsign}
+        logbookOwnerSecret={logbookOwnerSecret}
+        onRestoreLogbookSecret={handleRestoreLogbookSecret}
         currentBand={activeBand}
         currentFrequencyHz={currentFreqHz}
         currentMode={mode}
@@ -5729,12 +6979,13 @@ export default function App() {
         open={showSettingsModal}
         callsign={callsign}
         isCallsignPermanent={callsignPermanent}
-        qth={qth}
+        qth={settingsSuggestedQth ?? qth}
         txPowerW={txPowerW}
         compressionPct={compressionPct}
         sMeterDbPerStep={sMeterDbPerStep}
         currentNoiseFloorDbm={localNoiseFloorDbm}
         activeBand={activeBand}
+        initialGpsStatus={settingsGpsHint}
         onSave={(next) => {
           const finalCall = callsignPermanent ? callsign : next.callsign;
           const clampedPower = Math.min(MAX_TX_POWER_W, Math.max(MIN_TX_POWER_W, next.txPowerW));
@@ -5744,6 +6995,8 @@ export default function App() {
           setTxPowerW(clampedPower);
           setCompressionPct(next.compressionPct);
           setSMeterDbPerStep(clampedSMeterStep);
+          setSettingsGpsHint(null);
+          setSettingsSuggestedQth(null);
           saveStationProfile({
             callsign: finalCall,
             callsignPermanent,
@@ -5754,9 +7007,14 @@ export default function App() {
             compressionPct: next.compressionPct,
             sMeterDbPerStep: clampedSMeterStep,
           });
+          syncRoamingAiForQth(next.qth);
         }}
         onOpenCallsignRegistry={() => setShowCallsignModal(true)}
-        onClose={() => setShowSettingsModal(false)}
+        onClose={() => {
+          setSettingsGpsHint(null);
+          setSettingsSuggestedQth(null);
+          setShowSettingsModal(false);
+        }}
       />
 
       <CallsignRegistryModal

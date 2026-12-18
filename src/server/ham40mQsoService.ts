@@ -5,6 +5,7 @@ import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { HAM_QSO_40M_BEACON } from '../radio/beacons';
 import type { PropagationConditions } from '../types/radio';
 
@@ -1681,18 +1682,24 @@ function loadDiskCache() {
         payload.topicId === HAM_40M_TOPICS[idx].id &&
         payload.audioMimeType === 'audio/wav' &&
         typeof payload.audioBase64 === 'string' &&
-        payload.audioBase64.length > 100 &&
-        Buffer.from(payload.audioBase64.slice(0, 16), 'base64').subarray(0, 4).toString('ascii') === 'RIFF'
+        payload.audioBase64.length > 100
       ) {
-        topicAudioCache.set(idx, {
-          payload: {
-            ...payload,
-            topicIndex: idx,
-            nextTopicIndex: (idx + 1) % HAM_40M_TOPICS.length,
-            totalTopics: HAM_40M_TOPICS.length,
-          },
-          version: payload.version || '',
-        });
+        const header = Buffer.from(payload.audioBase64.slice(0, 64), 'base64');
+        const isRiff24k =
+          header.length >= 28 &&
+          header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+          header.readUInt32LE(24) >= 24000;
+        if (isRiff24k) {
+          topicAudioCache.set(idx, {
+            payload: {
+              ...payload,
+              topicIndex: idx,
+              nextTopicIndex: (idx + 1) % HAM_40M_TOPICS.length,
+              totalTopics: HAM_40M_TOPICS.length,
+            },
+            version: payload.version || '',
+          });
+        }
       }
     }
   } catch {
@@ -1926,54 +1933,128 @@ async function synthesizeDualSpeakerBackupTts(
   };
 }
 
-function generateOffline40mQsoAudio(
-  turns: Ham40mDialogueTurn[]
-): { base64Audio: string; mimeType: string } {
-  const sampleRate = 22050;
-  const totalSec = Math.max(8, Math.min(20, turns.length * 2.5));
-  const totalSamples = Math.floor(totalSec * sampleRate);
-  const samples = new Float32Array(totalSamples);
-  const segLen = Math.floor(totalSamples / Math.max(1, turns.length));
+function decodeMp3ToPcm24k(mp3Buffer: Buffer): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'mp3',
+      '-i',
+      'pipe:0',
+      '-af',
+      'aresample=24000,highpass=f=90,acompressor=threshold=-20dB:ratio=2.8:attack=5:release=60:makeup=3.5dB,volume=6dB,alimiter=limit=0.94:attack=3:release=40',
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-f',
+      's16le',
+      'pipe:1',
+    ]);
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // Ignore kill error
+      }
+      resolve(null);
+    }, 8000);
+    ff.stdout.on('data', (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+    ff.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const pcm = Buffer.concat(chunks);
+      resolve(code === 0 && pcm.length > 1024 ? pcm : null);
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(mp3Buffer);
+  });
+}
 
-  for (let idx = 0; idx < turns.length; idx++) {
-    const f0 = turns[idx].speaker === 'Mark' ? 128 : 215;
-    const start = idx * segLen;
-    const end = Math.min(totalSamples, start + segLen - Math.floor(0.2 * sampleRate));
-    for (let i = start; i < end; i++) {
-      const t = (i - start) / sampleRate;
-      const syl = 0.5 + 0.5 * Math.sin(2 * Math.PI * 3.8 * t);
-      const v =
-        (0.55 * Math.sin(2 * Math.PI * f0 * t) +
-          0.3 * Math.sin(2 * Math.PI * (f0 * 2.1) * t) +
-          0.18 * Math.sin(2 * Math.PI * 780 * t)) *
-        syl;
-      samples[i] = Math.max(-0.9, Math.min(0.9, v * 0.38));
+async function synthesize40mNeuralTurnPcm24k(
+  turn: Ham40mDialogueTurn
+): Promise<Buffer | null> {
+  const cleanText = cleanTurnTextForBackupTts(turn.text)
+    .replace(/&/g, ' and ')
+    .replace(/[<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanText) return null;
+
+  // Mark (K2MRK): deep natural US adult male; Elena (G4ELN): crisp natural adult female
+  const candidateVoices =
+    turn.speaker === 'Mark'
+      ? ['en-US-ChristopherNeural', 'en-US-BrianNeural', 'en-US-GuyNeural']
+      : ['en-AU-NatashaNeural', 'en-GB-LibbyNeural', 'en-US-JennyNeural'];
+
+  for (const voice of candidateVoices) {
+    const tts = new MsEdgeTTS({
+      connectionTimeoutMs: 3500,
+      synthesisTimeoutMs: 11000,
+    });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const mp3Buffer = await Promise.race([
+        (async () => {
+          await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+          const { audioStream } = tts.toStream(cleanText, { rate: '+10%' });
+          const chunks: Buffer[] = [];
+          for await (const chunk of audioStream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          return Buffer.concat(chunks);
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`40m Edge neural TTS timeout (${voice})`)), 11000);
+        }),
+      ]);
+
+      if (mp3Buffer.length >= 512) {
+        const pcm = await decodeMp3ToPcm24k(mp3Buffer);
+        if (pcm) return pcm;
+      }
+    } catch {
+      // Try next voice in gender-matched pool
+    } finally {
+      if (timer) clearTimeout(timer);
+      try {
+        tts.close();
+      } catch {
+        // Ignore close error
+      }
     }
   }
+  return null;
+}
 
-  const dataSize = samples.length * 2;
-  const buffer = Buffer.alloc(44 + dataSize);
-  buffer.write('RIFF', 0);
-  buffer.writeUInt32LE(36 + dataSize, 4);
-  buffer.write('WAVE', 8);
-  buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16);
-  buffer.writeUInt16LE(1, 20);
-  buffer.writeUInt16LE(1, 22);
-  buffer.writeUInt32LE(sampleRate, 24);
-  buffer.writeUInt32LE(sampleRate * 2, 28);
-  buffer.writeUInt16LE(2, 32);
-  buffer.writeUInt16LE(16, 34);
-  buffer.write('data', 36);
-  buffer.writeUInt32LE(dataSize, 40);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    buffer.writeInt16LE(Math.round(s < 0 ? s * 0x8000 : s * 0x7fff), offset);
-    offset += 2;
+async function synthesizeDualSpeakerNeuralTts(
+  turns: Ham40mDialogueTurn[]
+): Promise<{ base64Audio: string; mimeType: string } | null> {
+  const turnPcmBuffers = await Promise.all(turns.map((turn) => synthesize40mNeuralTurnPcm24k(turn)));
+  if (turnPcmBuffers.some((buf) => !buf)) {
+    return null;
   }
-  return { base64Audio: buffer.toString('base64'), mimeType: 'audio/wav' };
+
+  // Brief 220 ms VOX turnaround silence between Mark and Elena at 24 kHz
+  const pauseBuf = Buffer.alloc(Math.floor(24000 * 0.22) * 2);
+  const interleaved: Buffer[] = [];
+  for (let i = 0; i < turnPcmBuffers.length; i += 1) {
+    interleaved.push(turnPcmBuffers[i]!);
+    if (i < turnPcmBuffers.length - 1) {
+      interleaved.push(pauseBuf);
+    }
+  }
+  const wavBuffer = wrapPcm16MonoToWav(Buffer.concat(interleaved), 24000);
+  return {
+    base64Audio: wavBuffer.toString('base64'),
+    mimeType: 'audio/wav',
+  };
 }
 
 async function synthesizeDualSpeakerWithRetry(
@@ -1981,6 +2062,13 @@ async function synthesizeDualSpeakerWithRetry(
 ): Promise<{ base64Audio: string; mimeType: string }> {
   const nowMs = Date.now();
 
+  // 1. Studio 24 kHz dual-speaker neural human voices (Mark US male + Elena UK female)
+  const neuralAudio = await synthesizeDualSpeakerNeuralTts(turns);
+  if (neuralAudio) {
+    return neuralAudio;
+  }
+
+  // 2. Gemini dual-speaker neural TTS
   if (process.env.GEMINI_API_KEY?.trim() && nowMs >= tts40mQuotaCooldownUntilMs) {
     try {
       const ttsAi = getTtsAiClient();
@@ -2048,17 +2136,13 @@ async function synthesizeDualSpeakerWithRetry(
     }
   }
 
-  // Natural dual-accent backup TTS (Mark en-US / Elena en-GB)
-  try {
-    const backup = await synthesizeDualSpeakerBackupTts(turns);
-    if (backup.base64Audio.length > 500) {
-      return backup;
-    }
-  } catch {
-    // Fall through to guaranteed offline audio
+  // 3. Natural dual-accent backup TTS (Mark en-US / Elena en-GB) — never synthetic sine-wave oscillators
+  const backup = await synthesizeDualSpeakerBackupTts(turns);
+  if (backup.base64Audio.length > 500) {
+    return backup;
   }
 
-  return generateOffline40mQsoAudio(turns);
+  throw new Error('Unable to synthesize 40m dual-speaker human voice audio');
 }
 
 async function generateTopicUncached(
@@ -2129,13 +2213,13 @@ export async function getHam40mQsoAudio(
   const currentVersion = computeHam40mTopicVersion(idx, propagation);
 
   // Pre-warm the next topic in the background so transitions between ham topics stay seamless
-  if (process.env.GEMINI_API_KEY?.trim() && !topicAudioCache.has(nextIdx)) {
+  if (!topicAudioCache.has(nextIdx)) {
     void triggerTopicSynthesisInFlight(nextIdx, propagation).catch(() => {});
   }
 
   if (!forceRefresh && cached) {
     // Refresh propagation-sensitive topic in background if solar indices shifted
-    if (cached.version !== currentVersion && process.env.GEMINI_API_KEY?.trim()) {
+    if (cached.version !== currentVersion) {
       void triggerTopicSynthesisInFlight(idx, propagation).catch(() => {});
     }
     return {
@@ -2170,7 +2254,6 @@ export async function getHam40mQsoAudio(
 }
 
 export async function prewarmHam40mQso(propagation: PropagationConditions): Promise<void> {
-  if (!process.env.GEMINI_API_KEY?.trim()) return;
   for (const idx of [0, 1]) {
     if (topicAudioCache.has(idx)) continue;
     try {

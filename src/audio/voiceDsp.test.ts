@@ -6,13 +6,16 @@ import {
   computeIdleWhiteNoiseDb,
   computeRadioVoiceFilterParams,
   computeRxDigitalAudioGain,
+  computeRxNoiseAgcDuckFactor,
   computeSidetoneGain,
   computeTxAntennaAudioDrive,
   computeTxAudioMeterLevel,
+  computeVoiceBulletinAfGain,
   createDiodeSaturationCurve,
   normalizeIncomingRxVoipFrame,
   processTxMicFrame,
 } from './voiceDsp';
+import { SdrAudioEngine } from './sdrAudioEngine';
 
 test('AF gain and sidetone strictly mute at 0%, Audio Off, and Power Off', () => {
   assert.equal(computeCalibratedAfGain(0, true, true, false), 0);
@@ -32,6 +35,16 @@ test('AF gain and sidetone strictly mute at 0%, Audio Off, and Power Off', () =>
   const sideLow = computeSidetoneGain(25, true, true);
   const sideHigh = computeSidetoneGain(90, true, true);
   assert.ok(sideLow > 0 && sideLow < sideHigh && sideHigh <= 0.75);
+
+  // Laptop voice bulletin gain strictly mutes on 0%/off/TX and keeps mid/low AF clearly audible
+  assert.equal(computeVoiceBulletinAfGain(0, true, true, false), 0);
+  assert.equal(computeVoiceBulletinAfGain(68, false, true, false), 0);
+  assert.equal(computeVoiceBulletinAfGain(68, true, false, false), 0);
+  assert.equal(computeVoiceBulletinAfGain(68, true, true, true), 0);
+  const vLow = computeVoiceBulletinAfGain(25, true, true, false);
+  const vMid = computeVoiceBulletinAfGain(68, true, true, false);
+  const vHigh = computeVoiceBulletinAfGain(100, true, true, false);
+  assert.ok(vLow > low && vMid > mid && vMid >= 0.75 && vHigh <= 1.0);
 });
 
 test('SSB communications IF filter restricts voice to 300-2850 Hz radio passband with presence boost', () => {
@@ -509,6 +522,179 @@ test('ALC meter rests at 0% on RX/CW key-up and responds accurately to speech, c
   assert.ok(atuMatched.alcPct >= 20 && atuMatched.alcPct <= 40);
   assert.ok(atuMismatch.alcPct > atuMatched.alcPct + 20);
 });
+
+test('SdrAudioEngine.playRxVoiceBulletin returns false promptly when muted or when AudioContext.resume stalls', async () => {
+  const engine = new SdrAudioEngine();
+  const dummyWav = new ArrayBuffer(64);
+
+  // 1) Muted / 0 AF gain must return false immediately (never report started=true into a silent gain node)
+  engine.setAudioEnabled(false);
+  assert.equal(await engine.playRxVoiceBulletin(dummyWav, 1.0, 0), false);
+  engine.setAudioEnabled(true);
+  engine.setAfGainPct(0);
+  assert.equal(await engine.playRxVoiceBulletin(dummyWav, 1.0, 0), false);
+
+  // 2) Suspended AudioContext whose resume() never resolves must time out quickly (<1s) instead of hanging forever
+  engine.setAfGainPct(68);
+  const hangingCtx = {
+    state: 'suspended',
+    sampleRate: 48000,
+    currentTime: 0,
+    resume: () => new Promise<void>(() => {}),
+    createBuffer: () => ({}),
+    createBufferSource: () => ({ connect() {}, start() {} }),
+    destination: {},
+  };
+  (engine as unknown as { ctx: unknown }).ctx = hangingCtx;
+  const t0 = Date.now();
+  const started = await engine.playRxVoiceBulletin(dummyWav, 1.0, 0);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(started, false, 'Stalled AudioContext must return false so HTML5 fallback activates');
+  assert.ok(elapsedMs < 1000, `Expected timeout <1000ms, got ${elapsedMs}ms`);
+});
+
+test('computeRxNoiseAgcDuckFactor keeps realistic HF white noise audible during weak and strong QSOs', () => {
+  // Idle band: full normal HF band static
+  const idle = computeRxNoiseAgcDuckFactor({
+    bestSignalInPassband: false,
+    bestSignalSnrDb: 0,
+    isVoiceBulletinPlaying: false,
+  });
+  assert.equal(idle.noiseDuck, 1.0);
+  assert.equal(idle.impulseDuck, 1.0);
+
+  // Weak DX QSO in passband: gentle AGC settling, static remains strong so DX rides in band noise
+  const weakQso = computeRxNoiseAgcDuckFactor({
+    bestSignalInPassband: true,
+    bestSignalSnrDb: 8,
+    isVoiceBulletinPlaying: true,
+  });
+  assert.ok(
+    weakQso.noiseDuck >= 0.65 && weakQso.noiseDuck < 1.0,
+    `Expected weak QSO noiseDuck in [0.65, 1.0), got ${weakQso.noiseDuck}`
+  );
+  assert.ok(weakQso.impulseDuck >= 0.55);
+
+  // Strong S9+25 QSO with active voice playback: AGC gently quiets hiss (~5-6 dB), never mutes or double-ducks
+  const strongQso = computeRxNoiseAgcDuckFactor({
+    bestSignalInPassband: true,
+    bestSignalSnrDb: 40,
+    isVoiceBulletinPlaying: true,
+  });
+  assert.ok(
+    strongQso.noiseDuck >= 0.5 && strongQso.noiseDuck < weakQso.noiseDuck,
+    `Expected strong QSO noiseDuck >= 0.50 and < weak QSO (${weakQso.noiseDuck}), got ${strongQso.noiseDuck}`
+  );
+  assert.ok(strongQso.impulseDuck >= 0.45);
+
+  // Strong VoIP / CW / FT8 passband signal without voice bulletin also retains continuous noise floor
+  const strongPassbandOnly = computeRxNoiseAgcDuckFactor({
+    bestSignalInPassband: true,
+    bestSignalSnrDb: 36,
+    isVoiceBulletinPlaying: false,
+  });
+  assert.ok(
+    strongPassbandOnly.noiseDuck >= 0.55 && strongPassbandOnly.noiseDuck < 0.85,
+    `Expected strong passband noiseDuck in [0.55, 0.85), got ${strongPassbandOnly.noiseDuck}`
+  );
+});
+
+test('SdrAudioEngine preserves continuous white noise gain during active AI voice QSOs and mutes on power off', () => {
+  const makeParam = () => {
+    const param = {
+      value: 0,
+      lastTarget: 0,
+      cancelScheduledValues() {},
+      setTargetAtTime(val: number) {
+        param.value = val;
+        param.lastTarget = val;
+      },
+      setValueAtTime(val: number) {
+        param.value = val;
+        param.lastTarget = val;
+      },
+    };
+    return param;
+  };
+
+  const engine = new SdrAudioEngine();
+  const noiseGain = { gain: makeParam() };
+  const impulseGain = { gain: makeParam() };
+  const masterGain = { gain: makeParam() };
+  const voiceMasterGain = { gain: makeParam() };
+  const voiceBulletinGain = { gain: makeParam() };
+  const bandpassFilter = { frequency: makeParam(), Q: makeParam() };
+  const notchFilter = { frequency: makeParam(), Q: makeParam() };
+
+  const internal = engine as unknown as Record<string, unknown>;
+  internal.ctx = { state: 'running', currentTime: 1.0 };
+  internal.noiseGain = noiseGain;
+  internal.impulseGain = impulseGain;
+  internal.masterGain = masterGain;
+  internal.voiceMasterGain = voiceMasterGain;
+  internal.bandpassFilter = bandpassFilter;
+  internal.notchFilter = notchFilter;
+
+  const baseParams = {
+    afGainPct: 68,
+    rfGainPct: 75,
+    noiseReductionPct: 48,
+    notchPct: 0,
+    noiseBlankerPct: 20,
+    filterWidthKhz: 2.4,
+    mode: 'USB' as const,
+    isTransmitting: false,
+    audioEnabled: true,
+    noiseFloorDbm: -108,
+    bestSignalSnrDb: 0,
+    bestSignalInPassband: false,
+    auroraFlutter: 0,
+    isPoweredOn: true,
+  };
+
+  // 1) Idle band baseline
+  engine.updateParams(baseParams);
+  const idleNoise = noiseGain.gain.lastTarget;
+  const idleImpulse = impulseGain.gain.lastTarget;
+  assert.ok(idleNoise > 0.05, `Expected audible idle white noise gain, got ${idleNoise}`);
+  assert.ok(idleImpulse > 0.05, `Expected audible idle QRN impulse gain, got ${idleImpulse}`);
+
+  // 2) Active strong S9+20 Roaming AI voice QSO playing simultaneously
+  internal.voiceBulletinSrc = { stop() {}, disconnect() {}, detune: makeParam() };
+  internal.voiceBulletinGain = voiceBulletinGain;
+  internal.voiceBulletinAudible = true;
+  engine.updateParams({
+    ...baseParams,
+    bestSignalInPassband: true,
+    bestSignalSnrDb: 34,
+  });
+  const qsoNoise = noiseGain.gain.lastTarget;
+  const qsoImpulse = impulseGain.gain.lastTarget;
+  assert.ok(
+    qsoNoise >= idleNoise * 0.5 && qsoNoise < idleNoise,
+    `Expected QSO white noise (${qsoNoise}) to stay >= 50% of idle (${idleNoise}) while gently settling`
+  );
+  assert.ok(
+    qsoImpulse >= idleImpulse * 0.45,
+    `Expected QSO QRN impulse (${qsoImpulse}) to remain alive (>= 45% of idle ${idleImpulse})`
+  );
+
+  // 3) Turning antenna beam into a null fades voice gain cleanly to 0 and releases AGC back toward idle static
+  engine.updateParams({
+    ...baseParams,
+    bestSignalInPassband: false,
+    bestSignalSnrDb: 0,
+  });
+  engine.setRxVoiceBulletinParams(0, 0);
+  assert.equal(voiceBulletinGain.gain.lastTarget, 0, 'Off-beam null must fade voice gain cleanly to 0');
+  assert.equal(noiseGain.gain.lastTarget, idleNoise, 'Off-beam null must release AGC back to full idle band static');
+
+  // 4) Power off must still silence white noise & QRN completely
+  engine.updateParams({ ...baseParams, isPoweredOn: false });
+  assert.equal(noiseGain.gain.lastTarget, 0);
+  assert.equal(impulseGain.gain.lastTarget, 0);
+});
+
 
 
 

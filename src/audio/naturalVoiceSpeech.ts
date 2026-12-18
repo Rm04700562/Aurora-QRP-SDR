@@ -25,6 +25,14 @@ const ROBOTIC_OR_NOVELTY_VOICE_PATTERN =
 
 const NEURAL_QUALITY_PATTERN = /\b(natural|online|neural|google|enhanced|premium|siri)\b/i;
 
+const LEGACY_ROBOTIC_DESKTOP_SAPI_PATTERN =
+  /\bmicrosoft\s+(david|zira|mark|hazel|george|susan|richard|linda|catherine|heera|ravi|sean)\b/i;
+
+function isLegacyRoboticDesktopVoice(voice: MinimalSpeechVoice): boolean {
+  if (NEURAL_QUALITY_PATTERN.test(voice.name)) return false;
+  return LEGACY_ROBOTIC_DESKTOP_SAPI_PATTERN.test(voice.name);
+}
+
 export function classifyVoiceGender(voiceName: string): 'male' | 'female' | 'unknown' {
   const clean = voiceName.trim();
   if (!clean) return 'unknown';
@@ -65,6 +73,7 @@ export function pickVerifiedNaturalVoice<T extends MinimalSpeechVoice>(
   const candidates = voices.filter((v) => {
     const lang = (v.lang || '').toLowerCase();
     if (!lang.startsWith('en')) return false;
+    if (isLegacyRoboticDesktopVoice(v)) return false;
     return classifyVoiceGender(v.name) === gender;
   });
 
@@ -96,6 +105,34 @@ export function pickVerifiedNaturalVoice<T extends MinimalSpeechVoice>(
   return scored[0].voice;
 }
 
+const PORTABLE_SUFFIX_MAP: Record<string, string> = {
+  P: 'portable',
+  M: 'mobile',
+  MM: 'maritime mobile',
+  AM: 'aeronautical mobile',
+  QRP: 'Q R P',
+  A: 'alternative',
+  B: 'beacon',
+};
+
+const NON_CALLSIGN_TOKENS = new Set(['FT8', 'FT4', 'JT65', 'JT9', 'JS8', 'MP3', 'MP4', 'M100', 'K4D', 'KX2', 'SM7B', 'RE27', 'PR781']);
+
+function formatBrowserSpokenCallsign(callsign: string): string {
+  const parts = callsign.toUpperCase().split('/').filter(Boolean);
+  const speakPart = (p: string) =>
+    p
+      .split('')
+      .map((ch) => (ch === '0' ? 'zero' : ch))
+      .join(' ');
+  if (parts.length === 1) return speakPart(parts[0]);
+  const last = parts[parts.length - 1];
+  const portable = PORTABLE_SUFFIX_MAP[last];
+  if (portable && parts.length >= 2) {
+    return `${parts.slice(0, -1).map(speakPart).join(' stroke ')}, stroke ${portable}`;
+  }
+  return parts.map(speakPart).join(' stroke ');
+}
+
 /**
  * Formats HF radio text so natural voices pronounce callsigns, grids, signal reports,
  * and ham abbreviations cleanly like a real amateur radio operator.
@@ -104,12 +141,37 @@ export function prepareNaturalRadioSpeechText(text: string): string {
   return text
     .replace(/[*_`#]/g, '')
     .replace(/\s*·\s*/g, ', ')
-    .replace(/\b([A-Z]{1,2}\d[A-Z]{2,3})\b/g, (m) => m.split('').join(' '))
-    .replace(/\b([A-R]{2}\d{2})\b/g, (m) => m.split('').join(' '))
+    .replace(/\bLoTW\b/gi, 'Logbook of the World')
+    .replace(/\beQSL\b/gi, 'E Q S L')
+    .replace(/\bQRZ\b/gi, 'Q R Z')
+    .replace(
+      /(?<![A-Za-z0-9/])((?:[A-Z0-9]{1,3}\/)?(?:[A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9][A-Z]{1,4}(?:\/[A-Z0-9]{1,4})?)(?![A-Za-z0-9/])/g,
+      (m) => (NON_CALLSIGN_TOKENS.has(m.toUpperCase()) ? m : formatBrowserSpokenCallsign(m))
+    )
+    .replace(/\b([A-R]{2}\d{2})\b/g, (m) =>
+      m
+        .split('')
+        .map((ch) => (ch === '0' ? 'zero' : ch))
+        .join(' ')
+    )
     .replace(/\bCQ\b/g, 'C Q')
     .replace(/\bDX\b/g, 'D X')
     .replace(/\bQSO\b/g, 'Q S O')
     .replace(/\bQTH\b/g, 'Q T H')
+    .replace(/\bQSL\b/g, 'Q S L')
+    .replace(/\bQSB\b/g, 'Q S B')
+    .replace(/\bQRM\b/g, 'Q R M')
+    .replace(/\bQRN\b/g, 'Q R N')
+    .replace(/\bQRT\b/g, 'Q R T')
+    .replace(/\bQSY\b/g, 'Q S Y')
+    .replace(/\bQRP\b/g, 'Q R P')
+    .replace(/\bSFI\b/g, 'S F I')
+    .replace(/\bSWR\b/g, 'S W R')
+    .replace(/\bSSB\b/g, 'S S B')
+    .replace(/\bCW\b/g, 'C W')
+    .replace(/\bFT8\b/g, 'F T 8')
+    .replace(/\bMHz\b/gi, 'megahertz')
+    .replace(/\bkHz\b/gi, 'kilohertz')
     .replace(/\b599\b/g, 'five nine nine')
     .replace(/\b59\b/g, 'five nine')
     .replace(/\b58\b/g, 'five eight')

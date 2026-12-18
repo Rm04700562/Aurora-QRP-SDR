@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 
-export const ADMIN_OPERATOR_CALLSIGN = 'ZS1ROM';
+export const ADMIN_OPERATOR_CALLSIGN = 'ZS1AR';
 export const MIN_ADMIN_PASSCODE_LENGTH = 6;
 export const MAX_ADMIN_PASSCODE_LENGTH = 64;
 export const ADMIN_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
@@ -254,7 +254,7 @@ export class AdminAuthManager {
 
     if (!passcode || !verifyPasscodeAgainst(passcode, expectedCred)) {
       this.recordFailure(clientKey);
-      return { ok: false, status: 401, error: 'Invalid admin password for ZS1ROM.' };
+      return { ok: false, status: 401, error: `Invalid admin password for ${ADMIN_OPERATOR_CALLSIGN}.` };
     }
 
     this.clearFailures(clientKey);
@@ -268,7 +268,7 @@ export class AdminAuthManager {
     newPasscodeRaw: unknown
   ): { ok: true } | { ok: false; status: number; error: string } {
     if (!this.verifyBearer(authHeader)) {
-      return { ok: false, status: 401, error: 'ZS1ROM admin authentication required.' };
+      return { ok: false, status: 401, error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` };
     }
 
     const envPass = this.getEnvPasscode().trim();

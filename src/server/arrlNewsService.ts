@@ -1,9 +1,11 @@
+import { spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { ARRL_NEWS_BEACON, ARRL_NEWS_BEACON_80M, ArrlNewsBand } from '../radio/beacons';
 import type { PropagationConditions } from '../types/radio';
 
@@ -110,14 +112,28 @@ function loadDiskCache() {
     if (parsed.bands) {
       for (const band of ALL_ARRL_BANDS) {
         const payload = parsed.bands[band];
-        if (payload && typeof payload.audioBase64 === 'string' && payload.audioBase64.length > 100) {
-          audioCache.set(band, {
-            payload,
-            version: payload.version || '',
-            headlinesFingerprint: payload.headlinesFingerprint || '',
-            expiresAtMs: payload.expiresAtMs || 0,
-            synthesizedAtMs: payload.generatedAtMs || 0,
-          });
+        if (
+          payload &&
+          !payload.version?.endsWith('-fallback') &&
+          payload.headlinesFingerprint !== 'fallback' &&
+          payload.audioMimeType === 'audio/wav' &&
+          typeof payload.audioBase64 === 'string' &&
+          payload.audioBase64.length > 100
+        ) {
+          const header = Buffer.from(payload.audioBase64.slice(0, 64), 'base64');
+          const isRiff24k =
+            header.length >= 28 &&
+            header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            header.readUInt32LE(24) >= 24000;
+          if (isRiff24k) {
+            audioCache.set(band, {
+              payload,
+              version: payload.version || '',
+              headlinesFingerprint: payload.headlinesFingerprint || '',
+              expiresAtMs: payload.expiresAtMs || 0,
+              synthesizedAtMs: payload.generatedAtMs || 0,
+            });
+          }
         }
       }
     }
@@ -711,13 +727,171 @@ export function generateOfflineW1awAudio(
   return { base64Audio: buffer.toString('base64'), mimeType: 'audio/wav' };
 }
 
+function decodeMp3ToPcm24k(mp3Buffer: Buffer): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const ff = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'mp3',
+      '-i',
+      'pipe:0',
+      '-af',
+      'aresample=24000,highpass=f=90,acompressor=threshold=-20dB:ratio=2.8:attack=5:release=60:makeup=3.5dB,volume=6dB,alimiter=limit=0.94:attack=3:release=40',
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-f',
+      's16le',
+      'pipe:1',
+    ]);
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // Ignore kill error
+      }
+      resolve(null);
+    }, 10000);
+    ff.stdout.on('data', (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+    ff.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const pcm = Buffer.concat(chunks);
+      resolve(code === 0 && pcm.length >= 1024 ? pcm : null);
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(mp3Buffer);
+  });
+}
+
+function wrapPcm24kMonoToWav(pcm: Buffer): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(24000, 24);
+  header.writeUInt32LE(48000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+async function decodeMp3To24kWav(mp3Buffer: Buffer): Promise<Buffer | null> {
+  const pcm = await decodeMp3ToPcm24k(mp3Buffer);
+  return pcm ? wrapPcm24kMonoToWav(pcm) : null;
+}
+
+async function synthesizeArrlSingleChunkPcm24k(
+  cleanChunk: string,
+  edgeVoiceName: string,
+  timeoutMs = 9000
+): Promise<Buffer | null> {
+  const tts = new MsEdgeTTS({
+    connectionTimeoutMs: 4000,
+    synthesisTimeoutMs: timeoutMs,
+  });
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const mp3Buffer = await Promise.race([
+      (async () => {
+        await tts.setMetadata(edgeVoiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+        const { audioStream } = tts.toStream(cleanChunk, { rate: '+6%' });
+        const chunks: Buffer[] = [];
+        for await (const chunk of audioStream) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        return Buffer.concat(chunks);
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`ARRL Edge neural TTS timeout (${edgeVoiceName})`)), timeoutMs);
+      }),
+    ]);
+
+    if (mp3Buffer.length < 512) return null;
+    return await decodeMp3ToPcm24k(mp3Buffer);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      tts.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+async function synthesizeArrlNeuralSpeech(
+  script: string,
+  band: ArrlNewsBand
+): Promise<{ base64Audio: string; mimeType: string } | null> {
+  const cleanScript = script
+    .replace(/&/g, ' and ')
+    .replace(/[<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanScript) return null;
+
+  // Split full W1AW script into sentence chunks (~320 chars) synthesized concurrently in parallel
+  // so 85-100s news bulletins finish in ~3-5s with one consistent 24 kHz anchor voice.
+  const chunks = splitIntoTtsChunks(cleanScript, 320);
+  if (chunks.length === 0) return null;
+
+  const voices =
+    band === '80m'
+      ? ['en-US-BrianNeural', 'en-US-ChristopherNeural', 'en-US-GuyNeural']
+      : ['en-US-ChristopherNeural', 'en-US-BrianNeural', 'en-US-GuyNeural'];
+
+  for (const voice of voices) {
+    const pcmChunks = await Promise.all(
+      chunks.map((chunk) => synthesizeArrlSingleChunkPcm24k(chunk, voice, 9000))
+    );
+    if (pcmChunks.every((buf) => Boolean(buf))) {
+      const pauseBuf = Buffer.alloc(Math.floor(24000 * 0.18) * 2);
+      const interleaved: Buffer[] = [];
+      for (let i = 0; i < pcmChunks.length; i += 1) {
+        interleaved.push(pcmChunks[i]!);
+        if (i < pcmChunks.length - 1) {
+          interleaved.push(pauseBuf);
+        }
+      }
+      const wavBuf = wrapPcm24kMonoToWav(Buffer.concat(interleaved));
+      return {
+        base64Audio: wavBuf.toString('base64'),
+        mimeType: 'audio/wav',
+      };
+    }
+  }
+  return null;
+}
+
 async function synthesizeWithRetry(
   script: string,
-  voiceName: string
+  voiceName: string,
+  band: ArrlNewsBand = '20m'
 ): Promise<{ base64Audio: string; mimeType: string }> {
   const nowMs = Date.now();
 
-  // 1. Try Gemini TTS if configured and not cooling down
+  // 1. Studio 24 kHz neural human broadcast anchor voice (zero daily quota limit, crisp 24 kHz RIFF WAV)
+  const neuralAudio = await synthesizeArrlNeuralSpeech(script, band);
+  if (neuralAudio) {
+    return neuralAudio;
+  }
+
+  // 2. Try Gemini TTS if configured and not cooling down
   if (process.env.GEMINI_API_KEY?.trim() && !isArrlTtsQuotaCoolingDown(nowMs)) {
     try {
       const audioAi = getAudioAiClient();
@@ -754,22 +928,21 @@ async function synthesizeWithRetry(
         }
       }
     } catch {
-      // Non-fatal; continue to fallback TTS below
+      // Non-fatal; continue to backup human voice TTS below
     }
   }
 
-  // 2. High-fidelity natural voice fallback via backup TTS
-  try {
-    const backupAudio = await synthesizeWithBackupTts(script);
-    if (backupAudio.base64Audio.length > 500) {
-      return backupAudio;
+  // 3. Human voice backup TTS decoded to clean RIFF WAV
+  const backupAudio = await synthesizeWithBackupTts(script);
+  if (backupAudio.base64Audio.length > 500) {
+    const wavBuf = await decodeMp3To24kWav(Buffer.from(backupAudio.base64Audio, 'base64'));
+    if (wavBuf) {
+      return { base64Audio: wavBuf.toString('base64'), mimeType: 'audio/wav' };
     }
-  } catch {
-    // Continue to offline synthesis
+    return backupAudio;
   }
 
-  // 3. Built-in offline W1AW audio broadcast generator (guaranteed to succeed)
-  return generateOfflineW1awAudio(script);
+  throw new Error('Unable to synthesize W1AW human voice audio');
 }
 
 async function generateArrlNewsAudioUncached(
@@ -790,7 +963,7 @@ async function generateArrlNewsAudioUncached(
   const version = computeArrlNewsEditionVersion(liveHeadlines, propagation, nowMs);
   const expiresAtMs = getNextArrlNewsUpdateMs(nowMs);
 
-  const { base64Audio, mimeType } = await synthesizeWithRetry(script, spec.voiceName);
+  const { base64Audio, mimeType } = await synthesizeWithRetry(script, spec.voiceName, band);
 
   const updatedUtc = formatUtcLabel(nowMs);
   const nextUpdateUtc = formatUtcLabel(expiresAtMs);
@@ -868,7 +1041,7 @@ export async function getArrlNewsVoiceBulletin(
     if (!shouldResynthesizeArrlAudio(cached, activeFingerprint, now)) {
       return cached.payload;
     }
-    if (!isArrlTtsQuotaCoolingDown(now) && process.env.GEMINI_API_KEY?.trim()) {
+    if (!isArrlTtsQuotaCoolingDown(now)) {
       // Stale-while-revalidate: serve last known good AI audio immediately while updating in background
       void triggerBandRefreshInFlight(band, propagation).catch(() => {
         // Retain last valid audio; background poll will retry cleanly

@@ -580,13 +580,51 @@ export function stepRotorToward(currentDeg: number, targetDeg: number, maxStepDe
 }
 
 export function maidenheadFromLatLon(lat: number, lon: number): string {
-  const adjLon = Math.max(-180, Math.min(179.999, lon)) + 180;
-  const adjLat = Math.max(-90, Math.min(89.999, lat)) + 90;
+  const safeLat = Number.isFinite(lat) ? lat : 0;
+  const safeLon = Number.isFinite(lon) ? lon : 0;
+  const adjLon = Math.max(-180, Math.min(179.9999, safeLon)) + 180;
+  const adjLat = Math.max(-90, Math.min(89.9999, safeLat)) + 90;
   const fieldLon = String.fromCharCode(65 + Math.floor(adjLon / 20));
   const fieldLat = String.fromCharCode(65 + Math.floor(adjLat / 10));
   const sqLon = Math.floor((adjLon % 20) / 2);
   const sqLat = Math.floor(adjLat % 10);
   return `${fieldLon}${fieldLat}${sqLon}${sqLat}`;
+}
+
+/**
+ * Decodes a 4-character (e.g. "JF96") or 6-character (e.g. "JF96db") Maidenhead grid locator
+ * into the center latitude/longitude of that square/subsquare. Returns null if invalid.
+ */
+export function latLonFromMaidenhead(
+  rawGrid: string
+): { lat: number; lon: number; grid: string } | null {
+  const clean = rawGrid.trim().toUpperCase();
+  if (!/^[A-R]{2}[0-9]{2}([A-X]{2})?$/.test(clean)) {
+    return null;
+  }
+  const fLon = clean.charCodeAt(0) - 65;
+  const fLat = clean.charCodeAt(1) - 65;
+  const sLon = Number(clean[2]);
+  const sLat = Number(clean[3]);
+
+  let lon = fLon * 20 + sLon * 2 - 180;
+  let lat = fLat * 10 + sLat * 1 - 90;
+
+  if (clean.length === 6) {
+    const subLon = clean.charCodeAt(4) - 65;
+    const subLat = clean.charCodeAt(5) - 65;
+    lon += subLon * (2 / 24) + 1 / 24;
+    lat += subLat * (1 / 24) + 0.5 / 24;
+  } else {
+    lon += 1.0;
+    lat += 0.5;
+  }
+
+  return {
+    lat: Number(Math.max(-89.9, Math.min(89.9, lat)).toFixed(4)),
+    lon: Number(Math.max(-180, Math.min(180, lon)).toFixed(4)),
+    grid: clean.slice(0, 4),
+  };
 }
 
 const EARTH_RADIUS_KM = 6371;
@@ -3099,10 +3137,17 @@ export function evaluateRemoteSignal(params: {
   const sameFreq = station.band === rxBand && Math.abs(freqOffsetHz) <= passbandToleranceHz;
 
   if (isLiveDr2wActive(conditions) && conditions.dr2wDataset && distanceKm > 160) {
+    const ds = conditions.dr2wDataset;
+    const areaSpec = getDr2wAreaSpec(ds.area);
+    const originPt = { lat: areaSpec.lat, lon: areaSpec.lon };
+    const lookupPt =
+      haversineDistanceKm(station.qth, originPt) >= haversineDistanceKm(rxQth, originPt)
+        ? station.qth
+        : rxQth;
     const baseDr2wDb = sampleDr2wGridSnrDb(
-      conditions.dr2wDataset.bands[evalBand],
-      station.qth.lat,
-      station.qth.lon
+      ds.bands[evalBand],
+      lookupPt.lat,
+      lookupPt.lon
     );
     const dr2wEval = evaluateLiveDr2wMetrics({
       bandId: evalBand,

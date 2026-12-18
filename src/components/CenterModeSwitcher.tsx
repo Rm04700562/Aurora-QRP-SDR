@@ -92,6 +92,7 @@ interface CenterModeSwitcherProps {
   mode: RadioMode;
   teleprinterVariant?: TeleprinterVariant;
   stations: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
+  waterfallStations?: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
   signalBurstsRef?: React.RefObject<WaterfallSignalBurst[]>;
   allGlobalStations: RemoteStation[];
   spanKhz: number;
@@ -188,9 +189,12 @@ interface CenterModeSwitcherProps {
   roamingAiLastNotes?: string;
   roamingAiError?: string | null;
   onTuneToRoamingAi?: () => void;
+  onAimBeamToRoamingAi?: () => void;
   onSummonRoamingAiHere?: () => void;
   onRoamAiNextBand?: () => void;
   onHearRoamingAiCq?: () => void;
+  onStopRoamingAiVoice?: () => void;
+  onSelectRoamingOperator?: (operatorId: string) => void;
   onResetRoamingAiQso?: () => void;
   onSendRoamingAiMessage?: (message: string) => void;
   onLogRoamingAiQso?: () => void;
@@ -233,6 +237,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   mode,
   teleprinterVariant,
   stations,
+  waterfallStations,
   signalBurstsRef,
   allGlobalStations,
   spanKhz,
@@ -304,9 +309,12 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
   roamingAiLastNotes = '',
   roamingAiError = null,
   onTuneToRoamingAi,
+  onAimBeamToRoamingAi,
   onSummonRoamingAiHere,
   onRoamAiNextBand,
   onHearRoamingAiCq,
+  onStopRoamingAiVoice,
+  onSelectRoamingOperator,
   onResetRoamingAiQso,
   onSendRoamingAiMessage,
   onLogRoamingAiQso,
@@ -459,7 +467,7 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           isTransmitting={isTransmitting}
           micRms={micRms}
           mode={mode}
-          stations={stations}
+          stations={waterfallStations ?? stations}
           signalBurstsRef={signalBurstsRef}
           audioEngine={audioEngine}
           spanKhz={spanKhz}
@@ -495,9 +503,12 @@ export const CenterModeSwitcher: React.FC<CenterModeSwitcherProps> = ({
           lastOperatorNotes={roamingAiLastNotes}
           errorMessage={roamingAiError}
           onTuneToAi={() => onTuneToRoamingAi?.()}
+          onAimBeamToAi={onAimBeamToRoamingAi}
           onSummonAiHere={() => onSummonRoamingAiHere?.()}
           onRoamNextBand={() => onRoamAiNextBand?.()}
           onHearCq={() => onHearRoamingAiCq?.()}
+          onStopAiVoice={onStopRoamingAiVoice}
+          onSelectOperator={onSelectRoamingOperator}
           onResetQso={() => onResetRoamingAiQso?.()}
           onSendMessage={(m) => onSendRoamingAiMessage?.(m)}
           onLogAiQso={() => onLogRoamingAiQso?.()}

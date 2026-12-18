@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Crosshair, Maximize2 } from 'lucide-react';
 import { SdrAudioEngine } from '../audio/sdrAudioEngine';
 import { BANDS } from '../radio/physics';
+import { isVoiceBeaconId } from '../radio/beacons';
 import {
   buildWaterfallColorLut,
   clearWaterfallBuffer,
@@ -13,6 +14,8 @@ import {
   getDefaultSpanKhzForBandAndMode,
   getEffectiveSpanHz,
   getWaterfallPlotWidth,
+  isAiStationVisibleOnWaterfall,
+  isAiWaterfallStation,
   pixelXToFrequencyHz,
   pushWaterfallSliceRow,
   shiftWaterfallBufferHorizontal,
@@ -140,8 +143,8 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
     didDrag: false,
   });
 
-  // Strictly real connected incoming stations (zero synthetic beacons on waterfall)
-  const realUsers = stations.filter((s) => !s.station.isBeacon);
+  // Connected human peers + active AI voice/roaming stations (exclude non-voice synthetic beacons)
+  const visibleStations = stations.filter((s) => !s.station.isBeacon || isVoiceBeaconId(s.station.id));
 
   const stateRef = useRef({
     band,
@@ -157,7 +160,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
     isTransmitting,
     micRms,
     mode,
-    stations: realUsers,
+    stations: visibleStations,
     spanKhz,
     zoom,
     isPoweredOn,
@@ -183,7 +186,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
     isTransmitting,
     micRms,
     mode,
-    stations: realUsers,
+    stations: visibleStations,
     spanKhz,
     zoom,
     isPoweredOn,
@@ -494,7 +497,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
       sCtx.fillStyle = traceGrad;
       sCtx.fill();
 
-      // Real incoming signal pip markers along top of spectrum plot (emerald only; NO callsigns, NO beacons)
+      // Incoming signal pip markers along top of spectrum plot (emerald for live peers; amber for AI stations, zero callsigns)
       const signalMarkers = collectVisibleSignalMarkers({
         centerFreqHz: s.frequencyHz,
         spanKhz: s.spanKhz,
@@ -506,13 +509,23 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
         bursts: signalBurstsRef?.current,
       });
       for (const mk of signalMarkers) {
-        sCtx.fillStyle = '#34d399';
-        sCtx.beginPath();
-        sCtx.moveTo(mk.x, 12);
-        sCtx.lineTo(mk.x - 3.5, 6);
-        sCtx.lineTo(mk.x + 3.5, 6);
-        sCtx.closePath();
-        sCtx.fill();
+        if (mk.kind === 'ai') {
+          sCtx.fillStyle = '#fbbf24';
+          sCtx.beginPath();
+          sCtx.moveTo(mk.x, 14);
+          sCtx.lineTo(mk.x - 4, 7);
+          sCtx.lineTo(mk.x + 4, 7);
+          sCtx.closePath();
+          sCtx.fill();
+        } else {
+          sCtx.fillStyle = '#34d399';
+          sCtx.beginPath();
+          sCtx.moveTo(mk.x, 12);
+          sCtx.lineTo(mk.x - 3.5, 6);
+          sCtx.lineTo(mk.x + 3.5, 6);
+          sCtx.closePath();
+          sCtx.fill();
+        }
       }
 
       // Top-left RF status readout & top-right Hover Crosshair Frequency/dBm HUD (no callsigns)
@@ -612,7 +625,7 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     if (isPoweredOn) {
-      void audioEngine?.resumeIfNeeded();
+      void audioEngine?.unlockFromUserGesture();
     }
     const rect = e.currentTarget.getBoundingClientRect();
     updateHoverCoords(e);
@@ -669,7 +682,21 @@ export const SpectrumWaterfall: React.FC<SpectrumWaterfallProps> = ({
         spanKhz,
         zoom
       );
-      onTuneToFrequency(clickedHz);
+      // If clicking directly on a visible AI station's waterfall signal/marker, snap cleanly to its frequency & mode
+      const snappedAi = stateRef.current.stations.find((item) => {
+        if (item.station.band !== band || !isAiWaterfallStation(item.station)) return false;
+        if (!isAiStationVisibleOnWaterfall(item.station, item.evalResult)) return false;
+        const offsetHz = clickedHz - item.station.frequencyHz;
+        // Include SSB voice passband width (0..+2.8 kHz for USB, -2.8..0 kHz for LSB) plus generous click margin
+        if (item.station.mode === 'USB') return offsetHz >= -1400 && offsetHz <= 3200;
+        if (item.station.mode === 'LSB') return offsetHz <= 1400 && offsetHz >= -3200;
+        return Math.abs(offsetHz) <= 1800;
+      });
+      if (snappedAi) {
+        onTuneToFrequency(snappedAi.station.frequencyHz, snappedAi.station.mode);
+      } else {
+        onTuneToFrequency(clickedHz);
+      }
     }
   };
 

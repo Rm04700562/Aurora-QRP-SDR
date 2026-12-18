@@ -169,10 +169,12 @@ export function evaluateRoamingAiLink(params: {
   const minCopySnrDb = getRoamingCopyFloorDb(rxMode);
   const isDirectionalAntenna = ant.isDirectional;
   const isRotatableAntenna = ant.isDirectional && ant.isRotatable;
-  const isOffBeamNull = isDirectionalAntenna && beamLossDb >= 10;
-  const isBeamAligned = !isDirectionalAntenna || (offAxisDeg <= perf.beamwidthDeg * 0.85 && beamLossDb < 10);
+  const isOffBeamNull =
+    isDirectionalAntenna &&
+    (beamLossDb >= 9.5 || (!ant.isBidirectional && offAxisDeg >= 85 && beamLossDb >= 8));
+  const isBeamAligned = !isDirectionalAntenna || (offAxisDeg <= perf.beamwidthDeg * 0.85 && !isOffBeamNull);
 
-  // When a directional beam is turned well off-axis (side/rear null >= 10 dB loss),
+  // When a directional beam is turned well off-axis (side/rear null),
   // skywave DX signals (> 250 km) are rejected by the antenna's directional pattern;
   // only ultra-local groundwave (<= 250 km) with strong signal can bleed through the back.
   const isSkywaveDx = rxEval.distanceKm > 250;
@@ -245,5 +247,111 @@ export function evaluateRoamingAiLink(params: {
     rxAudioGain,
     minCopySnrDb,
     noCopyReason,
+  };
+}
+
+/**
+ * Maps a live RoamingAiLinkEvaluation to Web Audio voice playback gain (0..2.4).
+ * Strictly returns 0 when off-channel, propagation is closed, or the antenna is turned into a null,
+ * and smoothly scales gain across the directional beam pattern and live path SNR when open.
+ */
+export function computeRoamingVoiceOutputGain(
+  link: RoamingAiLinkEvaluation | null,
+  onRoamingChannel = true
+): number {
+  if (!onRoamingChannel || !link || !link.canUserHearAi || link.rxAudioGain <= 0) {
+    return 0;
+  }
+  return Number(Math.max(0.16, Math.min(2.4, link.rxAudioGain * 2.15)).toFixed(4));
+}
+
+export interface ClientPropagationOverride {
+  sfi?: number;
+  ssn?: number;
+  kIndex?: number;
+  aIndex?: number;
+  utcHour?: number;
+  auroraActive?: boolean;
+  sporadicE?: boolean;
+  greylineBoost?: boolean;
+  presetName?: string;
+  sourceLabel?: string;
+  useLiveDr2w?: boolean;
+}
+
+/**
+ * Merges the user's active transceiver propagation conditions (manual sliders, Aurora storm toggle,
+ * Quiet Night / Solar Max presets, or Live DR2W) with the server's live NOAA/DR2W snapshot so
+ * server-side roaming AI QSO gating always matches the exact propagation active on the user's rig.
+ */
+export function resolveEffectivePropagation(
+  serverConditions: PropagationConditions,
+  clientOverride?: ClientPropagationOverride | null
+): PropagationConditions {
+  if (!clientOverride || typeof clientOverride !== 'object') {
+    return serverConditions;
+  }
+
+  const sfi =
+    typeof clientOverride.sfi === 'number' && Number.isFinite(clientOverride.sfi)
+      ? Math.max(50, Math.min(350, Math.round(clientOverride.sfi)))
+      : serverConditions.sfi;
+  const ssn =
+    typeof clientOverride.ssn === 'number' && Number.isFinite(clientOverride.ssn)
+      ? Math.max(0, Math.min(350, Math.round(clientOverride.ssn)))
+      : serverConditions.ssn;
+  const kIndex =
+    typeof clientOverride.kIndex === 'number' && Number.isFinite(clientOverride.kIndex)
+      ? Math.max(0, Math.min(9, Math.round(clientOverride.kIndex)))
+      : serverConditions.kIndex;
+  const aIndex =
+    typeof clientOverride.aIndex === 'number' && Number.isFinite(clientOverride.aIndex)
+      ? Math.max(0, Math.min(400, Math.round(clientOverride.aIndex)))
+      : serverConditions.aIndex;
+  const utcHour =
+    typeof clientOverride.utcHour === 'number' && Number.isFinite(clientOverride.utcHour)
+      ? ((Math.floor(clientOverride.utcHour) % 24) + 24) % 24
+      : serverConditions.utcHour;
+  const auroraActive =
+    typeof clientOverride.auroraActive === 'boolean'
+      ? clientOverride.auroraActive
+      : serverConditions.auroraActive;
+  const sporadicE =
+    typeof clientOverride.sporadicE === 'boolean'
+      ? clientOverride.sporadicE
+      : serverConditions.sporadicE;
+  const greylineBoost =
+    typeof clientOverride.greylineBoost === 'boolean'
+      ? clientOverride.greylineBoost
+      : serverConditions.greylineBoost;
+
+  const isCustomOrStormOverride =
+    clientOverride.useLiveDr2w === false ||
+    auroraActive !== serverConditions.auroraActive ||
+    kIndex >= 6 ||
+    Math.abs(sfi - serverConditions.sfi) > 15 ||
+    utcHour !== serverConditions.utcHour;
+
+  return {
+    ...serverConditions,
+    sfi,
+    ssn,
+    kIndex,
+    aIndex,
+    utcHour,
+    auroraActive,
+    sporadicE,
+    greylineBoost,
+    presetName:
+      typeof clientOverride.presetName === 'string' && clientOverride.presetName.trim()
+        ? clientOverride.presetName.trim().slice(0, 48)
+        : serverConditions.presetName,
+    sourceLabel:
+      typeof clientOverride.sourceLabel === 'string' && clientOverride.sourceLabel.trim()
+        ? clientOverride.sourceLabel.trim().slice(0, 48)
+        : serverConditions.sourceLabel,
+    // Drop cached live DR2W grid when the operator chose a manual/simulated solar or storm preset
+    // so VOACAP / ITU-R P.533 evaluates the user's exact configured conditions faithfully.
+    dr2wDataset: isCustomOrStormOverride ? undefined : serverConditions.dr2wDataset,
   };
 }

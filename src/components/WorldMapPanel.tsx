@@ -48,6 +48,8 @@ interface WorldMapPanelProps {
   onSetRotorTarget?: (deg: number, immediate?: boolean) => void;
   isRotatable?: boolean;
   onLocateMe?: () => void;
+  isLocatingGps?: boolean;
+  gpsStatusMessage?: string | null;
   onOpenSettings?: () => void;
   onTuneArrlBeacon?: (band: '20m' | '40m' | '80m') => void;
   roamingAi?: RoamingAiState | null;
@@ -120,6 +122,8 @@ export const WorldMapPanel: React.FC<WorldMapPanelProps> = ({
   onSetRotorTarget,
   isRotatable = true,
   onLocateMe,
+  isLocatingGps = false,
+  gpsStatusMessage = null,
   onOpenSettings,
   onTuneArrlBeacon,
   roamingAi,
@@ -757,11 +761,13 @@ export const WorldMapPanel: React.FC<WorldMapPanelProps> = ({
           <button
             type="button"
             onClick={onLocateMe}
-            className="flex items-center gap-0.5 px-1 rounded border border-[#213349] bg-[#0a111c] hover:border-sky-400 text-[8.5px] text-sky-300 cursor-pointer"
+            disabled={isLocatingGps}
+            title={gpsStatusMessage || 'Use GPS or network QTH location'}
+            className="flex items-center gap-0.5 px-1 rounded border border-[#213349] bg-[#0a111c] hover:border-sky-400 text-[8.5px] text-sky-300 cursor-pointer disabled:opacity-60"
             aria-label="Use GPS Location"
           >
-            <LocateFixed className="w-2.5 h-2.5" aria-hidden="true" />
-            <span>GPS</span>
+            <LocateFixed className={`w-2.5 h-2.5 ${isLocatingGps ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{isLocatingGps ? '...' : 'GPS'}</span>
           </button>
         )}
       </div>

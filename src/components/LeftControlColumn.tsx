@@ -47,6 +47,7 @@ interface LeftControlColumnProps {
   txPowerW?: number;
   bandConditionsByBand?: Record<BandId, ReturnType<typeof evaluateBandCondition>>;
   onLocateMe?: () => void;
+  isLocatingGps?: boolean;
   onOpenSettings?: () => void;
 }
 
@@ -67,6 +68,7 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
   txPowerW = 15,
   bandConditionsByBand,
   onLocateMe,
+  isLocatingGps = false,
   onOpenSettings,
 }) => {
   const ant = getAntennaSpec(antennaId);
@@ -240,11 +242,12 @@ export const LeftControlColumn: React.FC<LeftControlColumnProps> = ({
               <button
                 type="button"
                 onClick={onLocateMe}
-                className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#223449] bg-[#0a111c] hover:border-sky-400 text-[8.5px] font-mono-tabular text-sky-300 cursor-pointer"
+                disabled={isLocatingGps}
+                className="flex items-center gap-0.5 px-1 py-0.5 rounded border border-[#223449] bg-[#0a111c] hover:border-sky-400 text-[8.5px] font-mono-tabular text-sky-300 cursor-pointer disabled:opacity-60"
                 aria-label="Center rotor map on my GPS location"
               >
-                <LocateFixed className="w-2.5 h-2.5" aria-hidden="true" />
-                <span>GPS</span>
+                <LocateFixed className={`w-2.5 h-2.5 ${isLocatingGps ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{isLocatingGps ? '...' : 'GPS'}</span>
               </button>
             )}
           </div>

@@ -7,6 +7,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Square,
   Volume2,
 } from 'lucide-react';
 import type {
@@ -41,13 +42,36 @@ interface AiQsoModuleProps {
   lastOperatorNotes: string;
   errorMessage: string | null;
   onTuneToAi: () => void;
+  onAimBeamToAi?: () => void;
   onSummonAiHere: () => void;
   onRoamNextBand: () => void;
   onHearCq: () => void;
+  onStopAiVoice?: () => void;
+  onSelectOperator?: (operatorId: string) => void;
   onResetQso: () => void;
   onSendMessage: (message: string) => void;
   onLogAiQso: () => void;
 }
+
+const ROAMING_OPERATOR_DIRECTORY: Array<{
+  id: string;
+  callsign: string;
+  name: string;
+  country: string;
+}> = [
+  { id: 'ea5mcr', callsign: 'EA5MCR', name: 'Carlos', country: 'ES' },
+  { id: 'k6slw', callsign: 'K6SLW', name: 'Sarah', country: 'US' },
+  { id: 'g4otb', callsign: 'G4OTB', name: 'Oliver', country: 'GB' },
+  { id: 'dl8hmk', callsign: 'DL8HMK', name: 'Hannah', country: 'DE' },
+  { id: 'vk2lnr', callsign: 'VK2LNR', name: 'Liam', country: 'AU' },
+  { id: 'py1sfr', callsign: 'PY1SFR', name: 'Sofia', country: 'BR' },
+  { id: 'jh1knt', callsign: 'JH1KNT', name: 'Kenji', country: 'JP' },
+  { id: 'zs6pvd', callsign: 'ZS6PVD', name: 'Pieter', country: 'ZA' },
+  { id: 'zl1dx', callsign: 'ZL1DX', name: 'Aroha', country: 'NZ' },
+  { id: 've3tla', callsign: 'VE3TLA', name: 'Marc', country: 'CA' },
+  { id: 'ja5vjx', callsign: 'JA5VJX', name: 'Keiko', country: 'JP' },
+  { id: 'lu8ddp', callsign: 'LU8DDP', name: 'Mateo', country: 'AR' },
+];
 
 const STAGE_LABEL: Record<RoamingAiQsoStage, string> = {
   calling_cq: 'Calling CQ',
@@ -77,9 +101,12 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
   lastRstGiven,
   errorMessage,
   onTuneToAi,
+  onAimBeamToAi,
   onSummonAiHere,
   onRoamNextBand,
   onHearCq,
+  onStopAiVoice,
+  onSelectOperator,
   onResetQso,
   onSendMessage,
   onLogAiQso,
@@ -130,7 +157,22 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
         {
           id: 'rig',
           label: 'Rig & Antenna',
-          text: `Running ${Math.round(txPowerW)} watts into my ${antennaName} here. How are the band conditions sounding on your end? Over.`,
+          text: `Running ${Math.round(txPowerW)} watts into my ${antennaName} here. What transceiver, mic, and antenna are you running in your shack? Over.`,
+        },
+        {
+          id: 'wx',
+          label: 'WX & Time',
+          text: `How is the local weather looking in ${roamingAi?.locationLabel ?? 'your area'}, and what is the local time there right now? Over.`,
+        },
+        {
+          id: 'dx',
+          label: 'DX & Prop',
+          text: `How are ${aiStation.band} propagation conditions and band openings sounding at your QTH today, and what DX or ham projects are you working on? Over.`,
+        },
+        {
+          id: 'qsl',
+          label: 'QSL / LoTW',
+          text: `Do you upload to Logbook of the World or send bureau QSL cards, and how does my audio quality sound on your receiver? Over.`,
         },
         {
           id: '73',
@@ -169,6 +211,22 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
           >
             {aiStation ? aiStation.callsign : 'ROAMING...'}
           </span>
+          {onSelectOperator && (
+            <select
+              aria-label="Select Roaming AI Operator"
+              data-testid="aiqso-operator-select"
+              disabled={isBusy}
+              value={roamingAi?.operatorId ?? 'zs6pvd'}
+              onChange={(e) => onSelectOperator(e.target.value)}
+              className="px-1 py-0.5 rounded border border-[#24364d] bg-[#0a1019] hover:border-sky-400 text-[10px] font-mono-tabular text-sky-200 focus:outline-none focus:border-sky-400 cursor-pointer disabled:opacity-40"
+            >
+              {ROAMING_OPERATOR_DIRECTORY.map((op) => (
+                <option key={op.id} value={op.id}>
+                  {op.callsign} · {op.name} ({op.country})
+                </option>
+              ))}
+            </select>
+          )}
           {roamingAi && (
             <>
               <span className="text-slate-200 truncate" data-testid="aiqso-operator-info">
@@ -249,6 +307,19 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
             <span>{isTunedToAi ? 'On Freq' : 'Tune AI'}</span>
           </button>
 
+          {roamingLink?.isRotatableAntenna && !roamingLink.isBeamAligned && onAimBeamToAi && (
+            <button
+              type="button"
+              data-testid="aiqso-aim-btn"
+              disabled={!isPoweredOn || !aiStation}
+              onClick={onAimBeamToAi}
+              className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-400/80 bg-amber-500/25 hover:bg-amber-400 hover:text-slate-950 text-amber-100 text-[9.5px] font-display font-semibold uppercase cursor-pointer disabled:opacity-40"
+            >
+              <Compass className="w-2.5 h-2.5" aria-hidden="true" />
+              <span>Aim {Math.round(roamingLink.bearingToAiDeg)}°</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="aiqso-summon-btn"
@@ -270,6 +341,18 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
             <Volume2 className="w-2.5 h-2.5" aria-hidden="true" />
             <span>Hear CQ</span>
           </button>
+
+          {isAiSpeaking && onStopAiVoice && (
+            <button
+              type="button"
+              data-testid="aiqso-stop-voice-btn"
+              onClick={onStopAiVoice}
+              className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-rose-400/70 bg-rose-500/20 hover:bg-rose-500 hover:text-slate-950 text-rose-200 text-[9.5px] font-display font-semibold uppercase cursor-pointer"
+            >
+              <Square className="w-2.5 h-2.5" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -314,7 +397,7 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
       <div
         ref={scrollRef}
         data-testid="aiqso-transcript"
-        className="flex-1 min-h-[76px] max-h-[112px] overflow-y-auto rounded border border-[#1c2c40] bg-[#04090f] p-1.5 font-mono-tabular text-[10.5px] space-y-1"
+        className="flex-1 min-h-[88px] max-h-[144px] overflow-y-auto rounded border border-[#1c2c40] bg-[#04090f] p-1.5 font-mono-tabular text-[10.5px] space-y-1.5"
       >
         {history.length === 0 ? (
           <div className="text-slate-400 space-y-1">
@@ -364,7 +447,22 @@ export const AiQsoModule: React.FC<AiQsoModuleProps> = ({
           </div>
         )}
         {errorMessage && (
-          <div className="text-rose-300 text-[10px]">{errorMessage}</div>
+          <div
+            data-testid="aiqso-error-banner"
+            className="px-2 py-1 rounded bg-rose-500/15 border border-rose-400/40 text-rose-200 text-[10px] flex items-center justify-between gap-1.5"
+          >
+            <span className="leading-tight">{errorMessage}</span>
+            {roamingLink?.isRotatableAntenna && !roamingLink.isBeamAligned && onAimBeamToAi && (
+              <button
+                type="button"
+                onClick={onAimBeamToAi}
+                className="shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-400/80 bg-amber-500/25 hover:bg-amber-400 hover:text-slate-950 text-amber-100 text-[9.5px] font-display font-semibold uppercase cursor-pointer"
+              >
+                <Compass className="w-2.5 h-2.5" aria-hidden="true" />
+                <span>Aim {Math.round(roamingLink.bearingToAiDeg)}°</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 

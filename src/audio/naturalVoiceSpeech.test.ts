@@ -64,11 +64,23 @@ test('pickVerifiedNaturalVoice returns null when no verified matching-gender voi
   assert.equal(pickVerifiedNaturalVoice(onlyFemale, 'male', 'en-US', 'ea5mcr'), null);
 });
 
+test('pickVerifiedNaturalVoice rejects legacy robotic desktop SAPI voices (David/Zira)', () => {
+  const onlyLegacyRobotic: MinimalSpeechVoice[] = [
+    { name: 'Microsoft David - English (United States)', lang: 'en-US', localService: true },
+    { name: 'Microsoft Zira - English (United States)', lang: 'en-US', localService: true },
+    { name: 'Microsoft Mark - English (United States)', lang: 'en-US', localService: true },
+  ];
+  assert.equal(pickVerifiedNaturalVoice(onlyLegacyRobotic, 'male', 'en-US', 'ea5mcr'), null);
+  assert.equal(pickVerifiedNaturalVoice(onlyLegacyRobotic, 'female', 'en-US', 'k6slw'), null);
+});
+
 test('prepareNaturalRadioSpeechText formats amateur callsigns, grids, and signal reports clearly', () => {
-  const out = prepareNaturalRadioSpeechText('CQ DX! This is EA5MCR in grid IM99, you are 59, 73!');
+  const out = prepareNaturalRadioSpeechText('CQ DX! This is EA5MCR in grid IM99, you are 59, LoTW QSL, 73!');
   assert.ok(out.includes('C Q D X'));
   assert.ok(out.includes('E A 5 M C R'));
   assert.ok(out.includes('I M 9 9'));
   assert.ok(out.includes('five nine'));
+  assert.ok(out.includes('Logbook of the World'));
+  assert.ok(out.includes('Q S L'));
   assert.ok(out.includes('seventy three'));
 });

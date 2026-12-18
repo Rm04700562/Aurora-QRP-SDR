@@ -24,21 +24,21 @@ test('resolveModerationMode supports explicit modes and legacy banCallsign boole
   assert.equal(resolveModerationMode(undefined, false), 'disconnect');
 });
 
-test('validateModerationRequest rejects missing targets and protects ZS1ROM', () => {
+test('validateModerationRequest rejects missing targets and protects ZS1AR', () => {
   const empty = validateModerationRequest({ callsign: '   ', mode: 'block' });
   assert.equal(empty.ok, false);
   if (!empty.ok) assert.equal(empty.status, 400);
 
-  const selfBlock = validateModerationRequest({ callsign: 'zs1rom', mode: 'block' });
+  const selfBlock = validateModerationRequest({ callsign: 'zs1ar', mode: 'block' });
   assert.equal(selfBlock.ok, false);
   if (!selfBlock.ok) {
     assert.equal(selfBlock.status, 400);
-    assert.match(selfBlock.error, /ZS1ROM/);
+    assert.match(selfBlock.error, /ZS1AR/);
   }
 
   const connectedSelf = validateModerationRequest(
     { stationId: 'op-123', mode: 'remove' },
-    'ZS1ROM'
+    'ZS1AR'
   );
   assert.equal(connectedSelf.ok, false);
 });

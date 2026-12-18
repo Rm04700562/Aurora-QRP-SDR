@@ -20,6 +20,7 @@ import type {
 } from './src/types/radio';
 import {
   buildConditionsFromDr2wDataset,
+  calculateBearingDeg,
   computeHourlyPropagationSnapshot,
   DEFAULT_TX_POWER_W,
   evaluateVoacapPath,
@@ -33,6 +34,12 @@ import {
   ssnFromSfi,
   syncLivePropagationClock,
 } from './src/radio/physics';
+import {
+  evaluateRoamingAiLink,
+  resolveEffectivePropagation,
+  type ClientPropagationOverride,
+} from './src/radio/roamingAiLink';
+import { estimateQthFromTimeZone } from './src/radio/azimuthalMap';
 import { fetchDr2wDataset } from './src/radio/dr2wServer';
 import {
   formatHrCallsign,
@@ -72,17 +79,20 @@ import {
   prewarmHam40mQso,
 } from './src/server/ham40mQsoService';
 import {
-  buildRoamingAiClusterSpot,
+  buildRoamingAiRosterClusterSpots,
+  focusRoamingAiOperator,
   generateRoamingAiCqAudio,
   generateRoamingAiQsoReply,
+  getActiveRoamingAiRoster,
   getCurrentRoamingAiState,
   prewarmRoamingAiCqAudio,
   resetRoamingAiSession,
   roamToNextBand,
+  rotateBackgroundRoamingRoster,
   setRoamingAiTransmitting,
   summonRoamingAiToFrequency,
 } from './src/server/roamingAiQsoService';
-import { QsoLogStore } from './src/server/qsoLogStore';
+import { deriveLogbookOwnerKey, QsoLogStore } from './src/server/qsoLogStore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -127,15 +137,15 @@ const assignedRadios = new Map<string, AssignedRadioIdentity>();
 
 const callsignRegistry: CallsignRecord[] = [
   {
-    id: 'reg-zs1rom',
-    callsign: 'ZS1ROM',
+    id: 'reg-zs1ar',
+    callsign: ADMIN_OPERATOR_CALLSIGN,
     type: 'HAM',
     countryCode: 'ZA',
     countryName: 'South Africa',
     divisionPrefix: '44',
     cqZone: 38,
     ituZone: 57,
-    operatorName: 'ZS1ROM Net Control (Cape Town)',
+    operatorName: `${ADMIN_OPERATOR_CALLSIGN} Net Control (Cape Town)`,
     grid: 'JF96',
     createdAt: '2026-11-24 08:00 UTC',
   },
@@ -172,17 +182,32 @@ function loadCallsignStore() {
             divisionPrefix: rec.divisionPrefix ?? geo?.divisionPrefix ?? countrySpec.division,
             cqZone: rec.cqZone ?? geo?.cqZone ?? countrySpec.cqZone,
             ituZone: rec.ituZone ?? geo?.ituZone ?? countrySpec.ituZone,
-            grid: rec.callsign === 'ZS1ROM' ? 'JF96' : rec.grid,
+            grid: rec.callsign === ADMIN_OPERATOR_CALLSIGN ? 'JF96' : rec.grid,
           };
         })
       );
+      if (!callsignRegistry.some((rec) => rec.callsign === ADMIN_OPERATOR_CALLSIGN)) {
+        callsignRegistry.unshift({
+          id: 'reg-zs1ar',
+          callsign: ADMIN_OPERATOR_CALLSIGN,
+          type: 'HAM',
+          countryCode: 'ZA',
+          countryName: 'South Africa',
+          divisionPrefix: '44',
+          cqZone: 38,
+          ituZone: 57,
+          operatorName: `${ADMIN_OPERATOR_CALLSIGN} Net Control (Cape Town)`,
+          grid: 'JF96',
+          createdAt: '2026-11-24 08:00 UTC',
+        });
+      }
     }
     if (parsed.assignedRadios) {
       for (const [rid, ident] of Object.entries(parsed.assignedRadios)) {
         if (ident && typeof ident.callsign === 'string') {
           assignedRadios.set(
             rid,
-            ident.callsign === 'ZS1ROM' ? { ...ident, grid: 'JF96' } : ident
+            ident.callsign === ADMIN_OPERATOR_CALLSIGN ? { ...ident, grid: 'JF96' } : ident
           );
         }
       }
@@ -261,20 +286,23 @@ function pruneServerClusterSpots(nowMs = Date.now()): boolean {
   return true;
 }
 
-function upsertRoamingAiClusterSpot(spot: DxClusterSpot) {
+function upsertRoamingAiClusterSpots(spots: DxClusterSpot[]) {
   for (let i = dxClusterSpots.length - 1; i >= 0; i -= 1) {
     if (dxClusterSpots[i].id.startsWith('spot-roaming-ai-')) {
       dxClusterSpots.splice(i, 1);
     }
   }
-  dxClusterSpots.unshift(spot);
-  if (dxClusterSpots.length > 100) dxClusterSpots.pop();
+  for (let i = spots.length - 1; i >= 0; i -= 1) {
+    dxClusterSpots.unshift(spots[i]);
+  }
+  while (dxClusterSpots.length > 100) dxClusterSpots.pop();
   broadcastToAll({ type: 'cluster:sync', spots: dxClusterSpots });
 }
 
-function broadcastRoamingAiState() {
-  const state = getCurrentRoamingAiState(sharedPropagation);
-  broadcastToAll({ type: 'roaming-ai:state', state });
+function broadcastRoamingAiState(conditions: PropagationConditions = sharedPropagation) {
+  const state = getCurrentRoamingAiState(conditions);
+  const roamingStations = getActiveRoamingAiRoster(conditions);
+  broadcastToAll({ type: 'roaming-ai:state', state, roamingStations });
 }
 
 // Permanent, uncapped disk-backed store for real user-logged QSOs (only removed manually)
@@ -508,6 +536,15 @@ async function ensureFreshHourlyPropagation(): Promise<PropagationConditions> {
   return sharedPropagation;
 }
 
+const VALID_DR2W_AREAS: ReadonlySet<Dr2wAreaId> = new Set<Dr2wAreaId>([
+  'europe',
+  'africa',
+  'n-america',
+  's-america',
+  'asia',
+  'australia',
+]);
+
 function parsePropagationQueryParams(source: Record<string, unknown>): {
   area: Dr2wAreaId;
   utcHour?: number;
@@ -515,14 +552,17 @@ function parsePropagationQueryParams(source: Record<string, unknown>): {
   const lat = Number(source.lat);
   const lon = Number(source.lon);
   const rawHour = Number(source.utcHour);
-  const area =
-    Number.isFinite(lat) && Number.isFinite(lon)
+  const rawArea = typeof source.area === 'string' ? source.area.trim().toLowerCase() : '';
+  const requestedArea =
+    rawArea === 'north_america' ? 'n-america' : rawArea === 'south_america' ? 's-america' : rawArea;
+  const area: Dr2wAreaId =
+    Number.isFinite(lat) && Number.isFinite(lon) && source.lat !== undefined && source.lon !== undefined
       ? resolveNearestDr2wArea({ lat, lon })
-      : typeof source.area === 'string'
-      ? resolveNearestDr2wArea(undefined)
+      : VALID_DR2W_AREAS.has(requestedArea as Dr2wAreaId)
+      ? (requestedArea as Dr2wAreaId)
       : 'europe';
   const utcHour =
-    Number.isFinite(rawHour) && rawHour >= 0 && rawHour < 24
+    Number.isFinite(rawHour) && rawHour >= 0 && rawHour < 24 && source.utcHour !== undefined
       ? Math.floor(rawHour)
       : undefined;
   return { area, utcHour };
@@ -532,6 +572,15 @@ function verifyAdminBearer(authHeader: string | undefined): boolean {
   return adminAuth.verifyBearer(authHeader);
 }
 
+function requireLogbookOwnerKey(req: express.Request, res: express.Response): string | null {
+  const ownerKey = deriveLogbookOwnerKey(req.header('x-logbook-owner'));
+  if (!ownerKey) {
+    res.status(401).json({ error: 'Private logbook owner key required.' });
+    return null;
+  }
+  return ownerKey;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
@@ -539,6 +588,7 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       connectedStations: clients.size,
       maxPowerW: MAX_TX_POWER_W,
       propagation: sharedPropagation,
@@ -556,6 +606,9 @@ async function startServer() {
     } else {
       try {
         conditions = await fetchLiveDr2wConditions({ area, utcHour, forceRefresh: false });
+        if (utcHour === undefined || utcHour === currentUtcHour) {
+          areaPropCache.set(area, { conditions, fetchedAtMs: nowMs });
+        }
       } catch {
         conditions = await ensureFreshHourlyPropagation();
       }
@@ -584,6 +637,9 @@ async function startServer() {
     } else {
       try {
         conditions = await fetchLiveDr2wConditions({ area, utcHour, forceRefresh: true });
+        if (utcHour === undefined || utcHour === currentUtcHour) {
+          areaPropCache.set(area, { conditions, fetchedAtMs: nowMs });
+        }
       } catch {
         conditions = await refreshHourlyPropagation(true);
       }
@@ -656,17 +712,177 @@ async function startServer() {
     return syncLivePropagationClock(sharedPropagation, nowMs);
   };
 
-  app.get('/api/roaming-ai/state', (_req, res) => {
-    const conditions = getNonBlockingPropagationSnapshot();
-    res.json({ state: getCurrentRoamingAiState(conditions) });
+  const areaPropCache = new Map<Dr2wAreaId, { conditions: PropagationConditions; fetchedAtMs: number }>();
+  const AREA_PROP_CACHE_TTL_MS = 30 * 60_000;
+
+  const getPropagationForUserQth = async (userQth?: {
+    lat: number;
+    lon: number;
+    grid: string;
+  }): Promise<PropagationConditions> => {
+    const base = getNonBlockingPropagationSnapshot();
+    if (!userQth || base.sourceLabel === 'Operator Override') {
+      return base;
+    }
+    const targetArea = resolveNearestDr2wArea(userQth);
+    if (base.dr2wDataset?.area === targetArea || targetArea === 'europe') {
+      return base;
+    }
+    const nowMs = Date.now();
+    const cached = areaPropCache.get(targetArea);
+    if (cached && nowMs - cached.fetchedAtMs < AREA_PROP_CACHE_TTL_MS) {
+      return syncLivePropagationClock(cached.conditions, nowMs);
+    }
+    const liveFetch = fetchLiveDr2wConditions({ area: targetArea, forceRefresh: false })
+      .then((cond) => {
+        areaPropCache.set(targetArea, { conditions: cond, fetchedAtMs: Date.now() });
+        return cond;
+      })
+      .catch(() => base);
+
+    return await Promise.race([
+      liveFetch,
+      new Promise<PropagationConditions>((resolve) => {
+        setTimeout(() => resolve(cached ? syncLivePropagationClock(cached.conditions, Date.now()) : base), 350);
+      }),
+    ]);
+  };
+
+  let roamingAiTxTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRoamingAiTxTimer = () => {
+    if (roamingAiTxTimer) {
+      clearTimeout(roamingAiTxTimer);
+      roamingAiTxTimer = null;
+    }
+  };
+  const scheduleRoamingAiTxRelease = (holdMs: number) => {
+    clearRoamingAiTxTimer();
+    roamingAiTxTimer = setTimeout(() => {
+      roamingAiTxTimer = null;
+      setRoamingAiTransmitting(false);
+      broadcastRoamingAiState();
+    }, holdMs);
+  };
+
+  app.get('/api/roaming-ai/state', async (req, res) => {
+    const rawLat = Number(req.query.lat);
+    const rawLon = Number(req.query.lon);
+    const userQth =
+      Number.isFinite(rawLat) && Number.isFinite(rawLon) && req.query.lat !== undefined && req.query.lon !== undefined
+        ? {
+            lat: rawLat,
+            lon: rawLon,
+            grid:
+              typeof req.query.grid === 'string' && req.query.grid.trim()
+                ? req.query.grid.trim().slice(0, 8)
+                : maidenheadFromLatLon(rawLat, rawLon),
+          }
+        : undefined;
+    const userAntennaId =
+      typeof req.query.antennaId === 'string' && req.query.antennaId.trim()
+        ? (req.query.antennaId.trim() as AntennaId)
+        : 'yagi5';
+    const rawPowerW = Number(req.query.powerW);
+    const userPowerW =
+      Number.isFinite(rawPowerW) && rawPowerW > 0 ? Math.max(5, Math.min(1500, rawPowerW)) : 15;
+    const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
+    const rawBand = typeof req.query.band === 'string' ? req.query.band : '';
+    const preferredBand = allowedBands.includes(rawBand as BandId) ? (rawBand as BandId) : undefined;
+
+    const conditions = await getPropagationForUserQth(userQth);
+    let state = getCurrentRoamingAiState(conditions);
+
+    // If user QTH is supplied and no QSO is in progress, ensure the roaming operator is on a genuinely open band for them
+    if (userQth && state.status !== 'in_qso' && !state.activePartnerCallsign) {
+      const isDifferentBand = Boolean(preferredBand && state.station.band !== preferredBand);
+      const link = !isDifferentBand
+        ? evaluateRoamingAiLink({
+            station: state.station,
+            userQth,
+            rxBand: state.station.band,
+            rxFrequencyHz: state.station.frequencyHz,
+            rxMode: state.station.mode,
+            userAntennaId,
+            userRotorHeadingDeg: calculateBearingDeg(userQth, state.station.qth),
+            userPowerW,
+            conditions,
+          })
+        : null;
+
+      if (isDifferentBand || !link?.twoWayOpen) {
+        const roamed = roamToNextBand(conditions, {
+          force: true,
+          preferredBand,
+          userQth,
+          userAntennaId,
+          userPowerW,
+        });
+        state = roamed.state;
+        const roster = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW });
+        upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(roster));
+        broadcastRoamingAiState(conditions);
+        void prewarmRoamingAiCqAudio(conditions);
+      }
+    }
+
+    const roamingStations = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW });
+    res.json({ state, roamingStations });
   });
 
-  app.post('/api/roaming-ai/roam', (req, res) => {
-    const conditions = getNonBlockingPropagationSnapshot();
+  app.post('/api/roaming-ai/focus', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const operatorIdOrCallsign =
+      typeof body.operatorId === 'string' && body.operatorId.trim()
+        ? body.operatorId.trim()
+        : typeof body.callsign === 'string' && body.callsign.trim()
+        ? body.callsign.trim()
+        : '';
+    if (!operatorIdOrCallsign) {
+      res.status(400).json({ error: 'operatorId or callsign is required.' });
+      return;
+    }
+    const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
+    const userQth =
+      rawQth && Number.isFinite(Number(rawQth.lat)) && Number.isFinite(Number(rawQth.lon))
+        ? {
+            lat: Number(rawQth.lat),
+            lon: Number(rawQth.lon),
+            grid: typeof rawQth.grid === 'string' ? rawQth.grid.slice(0, 8) : 'IO91',
+          }
+        : undefined;
+    const userAntennaId = typeof body.userAntennaId === 'string' ? (body.userAntennaId as AntennaId) : undefined;
+    const userPowerW =
+      typeof body.userPowerW === 'number' && Number.isFinite(body.userPowerW)
+        ? Math.max(5, Math.min(1500, body.userPowerW))
+        : 15;
+    const conditions = await getPropagationForUserQth(userQth);
+    const focused = focusRoamingAiOperator(operatorIdOrCallsign, conditions, {
+      userQth,
+      userAntennaId,
+      userPowerW,
+    });
+    if (!focused) {
+      res.status(404).json({ error: 'Roaming operator not found.' });
+      return;
+    }
+    const roamingStations = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW });
+    upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(roamingStations));
+    broadcastRoamingAiState(conditions);
+    void prewarmRoamingAiCqAudio(conditions);
+    res.json({ state: focused, roamingStations });
+  });
+
+  app.post('/api/roaming-ai/roam', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '80m'];
     const rawBand = typeof body.band === 'string' ? body.band : '';
     const preferredBand = allowedBands.includes(rawBand as BandId) ? (rawBand as BandId) : undefined;
+    const preferredOperatorId =
+      typeof body.operatorId === 'string' && body.operatorId.trim()
+        ? body.operatorId.trim()
+        : typeof body.callsign === 'string' && body.callsign.trim()
+        ? body.callsign.trim()
+        : undefined;
     const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
     const userQth =
       rawQth && Number.isFinite(Number(rawQth.lat)) && Number.isFinite(Number(rawQth.lon))
@@ -681,22 +897,35 @@ async function startServer() {
       typeof body.userRotorHeadingDeg === 'number' && Number.isFinite(body.userRotorHeadingDeg)
         ? body.userRotorHeadingDeg
         : undefined;
+    const userPowerW =
+      typeof body.userPowerW === 'number' && Number.isFinite(body.userPowerW)
+        ? Math.max(5, Math.min(1500, body.userPowerW))
+        : 15;
 
+    const serverConditions = await getPropagationForUserQth(userQth);
+    const conditions = resolveEffectivePropagation(
+      serverConditions,
+      body.propagation as ClientPropagationOverride | undefined
+    );
+    clearRoamingAiTxTimer();
+    setRoamingAiTransmitting(false);
     const result = roamToNextBand(conditions, {
       force: true,
       preferredBand,
+      preferredOperatorId,
       userQth,
       userAntennaId,
       userRotorHeadingDeg,
+      userPowerW,
     });
-    upsertRoamingAiClusterSpot(result.spot);
-    broadcastRoamingAiState();
+    const roamingStations = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW });
+    upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(roamingStations));
+    broadcastRoamingAiState(conditions);
     void prewarmRoamingAiCqAudio(conditions);
-    res.json({ state: result.state, roamed: result.roamed });
+    res.json({ state: result.state, roamed: result.roamed, roamingStations });
   });
 
-  app.post('/api/roaming-ai/summon', (req, res) => {
-    const conditions = getNonBlockingPropagationSnapshot();
+  app.post('/api/roaming-ai/summon', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
     const band: BandId =
@@ -708,6 +937,12 @@ async function startServer() {
         ? body.frequencyHz
         : 14_235_000;
     const mode = typeof body.mode === 'string' ? (body.mode as RadioMode) : undefined;
+    const preferredOperatorId =
+      typeof body.operatorId === 'string' && body.operatorId.trim()
+        ? body.operatorId.trim()
+        : typeof body.callsign === 'string' && body.callsign.trim()
+        ? body.callsign.trim()
+        : undefined;
     const userCallsign = typeof body.userCallsign === 'string' ? sanitizeCallsign(body.userCallsign) : undefined;
     const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
     const userQth =
@@ -727,26 +962,41 @@ async function startServer() {
       typeof body.userPowerW === 'number' && Number.isFinite(body.userPowerW) ? body.userPowerW : undefined;
     const userSwr =
       typeof body.userSwr === 'number' && Number.isFinite(body.userSwr) ? body.userSwr : undefined;
+    const atuMatchFactor =
+      typeof body.atuMatchFactor === 'number' && Number.isFinite(body.atuMatchFactor)
+        ? Math.max(0, Math.min(1, body.atuMatchFactor))
+        : 0;
 
+    const serverConditions = await getPropagationForUserQth(userQth);
+    const conditions = resolveEffectivePropagation(
+      serverConditions,
+      body.propagation as ClientPropagationOverride | undefined
+    );
     const result = summonRoamingAiToFrequency({
       band,
       frequencyHz,
       mode,
+      preferredOperatorId,
       userCallsign,
       userQth,
       userAntennaId,
       userRotorHeadingDeg,
       userPowerW,
       userSwr,
+      atuMatchFactor,
       propagation: conditions,
     });
     if (result.reachable) {
-      upsertRoamingAiClusterSpot(result.spot);
-      broadcastRoamingAiState();
+      clearRoamingAiTxTimer();
+      setRoamingAiTransmitting(false);
+      const roster = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW });
+      upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(roster));
+      broadcastRoamingAiState(conditions);
       void prewarmRoamingAiCqAudio(conditions);
     }
     res.json({
       state: result.state,
+      roamingStations: getActiveRoamingAiRoster(conditions, { userQth, userAntennaId, userPowerW }),
       reachable: result.reachable,
       noCopyReason: result.noCopyReason,
       recommendedBearingDeg: result.recommendedBearingDeg,
@@ -754,16 +1004,106 @@ async function startServer() {
     });
   });
 
-  app.get('/api/roaming-ai/cq-audio', async (_req, res) => {
+  app.get('/api/roaming-ai/cq-audio', async (req, res) => {
     try {
-      const conditions = getNonBlockingPropagationSnapshot();
-      const payload = await generateRoamingAiCqAudio(conditions);
+      const rawLat = Number(req.query.lat);
+      const rawLon = Number(req.query.lon);
+      const preferredOperatorId =
+        typeof req.query.operatorId === 'string' && req.query.operatorId.trim()
+          ? req.query.operatorId.trim()
+          : typeof req.query.callsign === 'string' && req.query.callsign.trim()
+          ? req.query.callsign.trim()
+          : undefined;
+      const userQth =
+        Number.isFinite(rawLat) && Number.isFinite(rawLon) && req.query.lat !== undefined && req.query.lon !== undefined
+          ? {
+              lat: rawLat,
+              lon: rawLon,
+              grid:
+                typeof req.query.grid === 'string' && req.query.grid.trim()
+                  ? req.query.grid.trim().slice(0, 8)
+                  : maidenheadFromLatLon(rawLat, rawLon),
+            }
+          : undefined;
+      const serverConditions = await getPropagationForUserQth(userQth);
+      const hasPropOverride =
+        req.query.sfi !== undefined ||
+        req.query.kIndex !== undefined ||
+        req.query.utcHour !== undefined ||
+        req.query.auroraActive !== undefined ||
+        req.query.useLiveDr2w !== undefined;
+      const conditions = hasPropOverride
+        ? resolveEffectivePropagation(serverConditions, {
+            sfi: req.query.sfi !== undefined ? Number(req.query.sfi) : undefined,
+            ssn: req.query.ssn !== undefined ? Number(req.query.ssn) : undefined,
+            kIndex: req.query.kIndex !== undefined ? Number(req.query.kIndex) : undefined,
+            aIndex: req.query.aIndex !== undefined ? Number(req.query.aIndex) : undefined,
+            utcHour: req.query.utcHour !== undefined ? Number(req.query.utcHour) : undefined,
+            auroraActive:
+              req.query.auroraActive !== undefined ? req.query.auroraActive === '1' || req.query.auroraActive === 'true' : undefined,
+            sporadicE:
+              req.query.sporadicE !== undefined ? req.query.sporadicE === '1' || req.query.sporadicE === 'true' : undefined,
+            useLiveDr2w:
+              req.query.useLiveDr2w !== undefined ? req.query.useLiveDr2w === '1' || req.query.useLiveDr2w === 'true' : undefined,
+          })
+        : serverConditions;
+
+      const userAntennaId =
+        typeof req.query.antennaId === 'string' && req.query.antennaId.trim()
+          ? (req.query.antennaId.trim() as AntennaId)
+          : undefined;
+      const rawHeading = Number(req.query.headingDeg);
+      const userRotorHeadingDeg =
+        req.query.headingDeg !== undefined && Number.isFinite(rawHeading) ? rawHeading : undefined;
+      const rawPower = Number(req.query.powerW);
+      const userPowerW = req.query.powerW !== undefined && Number.isFinite(rawPower) ? rawPower : 100;
+      const rawSwr = Number(req.query.swr);
+      const userSwr = req.query.swr !== undefined && Number.isFinite(rawSwr) ? rawSwr : undefined;
+      const rawAtu = Number(req.query.atuMatchFactor);
+      const atuMatchFactor =
+        req.query.atuMatchFactor !== undefined && Number.isFinite(rawAtu)
+          ? Math.max(0, Math.min(1, rawAtu))
+          : 0;
+
+      if (userQth && userAntennaId) {
+        const targetState = preferredOperatorId
+          ? focusRoamingAiOperator(preferredOperatorId, conditions, { userQth, userAntennaId, userPowerW }) ??
+            getCurrentRoamingAiState(conditions)
+          : getCurrentRoamingAiState(conditions);
+        const link = evaluateRoamingAiLink({
+          station: targetState.station,
+          userQth,
+          rxBand: targetState.station.band,
+          rxFrequencyHz: targetState.station.frequencyHz,
+          rxMode: targetState.station.mode,
+          userAntennaId,
+          userRotorHeadingDeg: userRotorHeadingDeg ?? 0,
+          userPowerW,
+          userSwr,
+          atuMatchFactor,
+          conditions,
+        });
+        if (!link.canUserHearAi) {
+          res.json({
+            noCopy: true,
+            noCopyReason:
+              link.noCopyReason ||
+              `Cannot copy ${targetState.station.callsign} — check antenna heading (${Math.round(
+                link.bearingToAiDeg
+              )}°) and band propagation.`,
+            state: targetState,
+            audioBase64: '',
+            text: '',
+          });
+          return;
+        }
+      }
+
+      const payload = await generateRoamingAiCqAudio(conditions, preferredOperatorId);
       setRoamingAiTransmitting(true);
       broadcastRoamingAiState();
-      setTimeout(() => {
-        setRoamingAiTransmitting(false);
-        broadcastRoamingAiState();
-      }, 5500);
+      const holdMs = Math.min(18_000, Math.max(8_000, (payload.text?.length ?? 110) * 65));
+      scheduleRoamingAiTxRelease(holdMs);
       res.json(payload);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to generate roaming AI CQ audio.';
@@ -773,7 +1113,6 @@ async function startServer() {
 
   app.post('/api/roaming-ai/qso-turn', async (req, res) => {
     try {
-      const conditions = getNonBlockingPropagationSnapshot();
       const body = (req.body ?? {}) as Record<string, unknown>;
       const userCallsign = sanitizeCallsign(body.userCallsign);
       const rawQth = body.userQth as { lat?: number; lon?: number; grid?: string } | undefined;
@@ -786,6 +1125,11 @@ async function startServer() {
             }
           : { lat: 51.5, lon: -0.1, grid: 'IO91' };
 
+      const serverConditions = await getPropagationForUserQth(userQth);
+      const conditions = resolveEffectivePropagation(
+        serverConditions,
+        body.propagation as ClientPropagationOverride | undefined
+      );
       const currentState = getCurrentRoamingAiState(conditions);
       const allowedBands: BandId[] = ['10m', '12m', '15m', '17m', '20m', '30m', '40m', '60m', '80m', '160m'];
       const band: BandId =
@@ -805,6 +1149,10 @@ async function startServer() {
           : undefined;
       const userSwr =
         typeof body.userSwr === 'number' && Number.isFinite(body.userSwr) ? body.userSwr : undefined;
+      const atuMatchFactor =
+        typeof body.atuMatchFactor === 'number' && Number.isFinite(body.atuMatchFactor)
+          ? Math.max(0, Math.min(1, body.atuMatchFactor))
+          : 0;
 
       const response = await generateRoamingAiQsoReply({
         userCallsign,
@@ -819,6 +1167,7 @@ async function startServer() {
         userAntennaId,
         userRotorHeadingDeg,
         userSwr,
+        atuMatchFactor,
         userAntennaName: typeof body.userAntennaName === 'string' ? body.userAntennaName : undefined,
         snrDb: typeof body.snrDb === 'number' ? body.snrDb : undefined,
         propagation: conditions,
@@ -828,19 +1177,18 @@ async function startServer() {
 
       if (!response.noCopy) {
         if (
+          response.state.operatorId !== currentState.operatorId ||
           response.state.station.band !== currentState.station.band ||
           response.state.station.frequencyHz !== currentState.station.frequencyHz
         ) {
-          upsertRoamingAiClusterSpot(buildRoamingAiClusterSpot(response.state));
+          const roster = getActiveRoamingAiRoster(conditions, { userQth, userAntennaId });
+          upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(roster));
         }
 
         setRoamingAiTransmitting(true);
-        broadcastRoamingAiState();
-        const txHoldMs = Math.min(10_000, Math.max(3000, response.replyText.length * 52));
-        setTimeout(() => {
-          setRoamingAiTransmitting(false);
-          broadcastRoamingAiState();
-        }, txHoldMs);
+        broadcastRoamingAiState(conditions);
+        const txHoldMs = Math.min(34_000, Math.max(4_000, response.replyText.length * 55));
+        scheduleRoamingAiTxRelease(txHoldMs);
       }
 
       res.json(response);
@@ -851,11 +1199,14 @@ async function startServer() {
   });
 
   app.post('/api/roaming-ai/reset', (req, res) => {
+    clearRoamingAiTxTimer();
+    setRoamingAiTransmitting(false);
     const conditions = getNonBlockingPropagationSnapshot();
     const userCallsign = sanitizeCallsign(req.body?.userCallsign);
     const state = resetRoamingAiSession(userCallsign, conditions);
-    broadcastRoamingAiState();
-    res.json({ state });
+    const roamingStations = getActiveRoamingAiRoster(conditions);
+    broadcastRoamingAiState(conditions);
+    res.json({ state, roamingStations });
   });
 
   app.get('/api/stations', (req, res) => {
@@ -867,14 +1218,58 @@ async function startServer() {
     res.json({ stations: list });
   });
 
-  app.get('/api/geolocate', (req, res) => {
-    const cityLatLong = req.header('x-appengine-citylatlong');
+  const ipGeoCache = new Map<
+    string,
+    { qth: { lat: number; lon: number; grid: string } | null; expiresAtMs: number }
+  >();
+
+  const extractPublicClientIp = (req: express.Request): string | null => {
+    const candidates: string[] = [];
+    const xff = req.header('x-forwarded-for');
+    if (xff) {
+      candidates.push(...xff.split(',').map((s) => s.trim()));
+    }
+    const cfIp = req.header('cf-connecting-ip');
+    if (cfIp) candidates.push(cfIp.trim());
+    const xReal = req.header('x-real-ip');
+    if (xReal) candidates.push(xReal.trim());
+    if (req.socket?.remoteAddress) candidates.push(req.socket.remoteAddress.trim());
+
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+      if (
+        ip === '127.0.0.1' ||
+        ip === '::1' ||
+        ip === 'localhost' ||
+        ip.startsWith('10.') ||
+        ip.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2[0-9]|3[01])\./.test(ip) ||
+        /^f[cd][0-9a-f:]+$/i.test(ip) ||
+        ip.startsWith('fe80:')
+      ) {
+        continue;
+      }
+      return ip;
+    }
+    return null;
+  };
+
+  app.get('/api/geolocate', async (req, res) => {
     let lat: number | null = null;
     let lon: number | null = null;
 
-    if (cityLatLong && cityLatLong.includes(',')) {
-      const [rawLat, rawLon] = cityLatLong.split(',').map(Number);
-      if (Number.isFinite(rawLat) && Number.isFinite(rawLon)) {
+    const coordHeader =
+      req.header('x-appengine-citylatlong') ?? req.header('x-client-geo-location') ?? '';
+    if (coordHeader && coordHeader.includes(',')) {
+      const [rawLat, rawLon] = coordHeader.split(',').map(Number);
+      if (
+        Number.isFinite(rawLat) &&
+        Number.isFinite(rawLon) &&
+        Math.abs(rawLat) <= 90 &&
+        Math.abs(rawLon) <= 180 &&
+        (rawLat !== 0 || rawLon !== 0)
+      ) {
         lat = rawLat;
         lon = rawLon;
       }
@@ -891,24 +1286,104 @@ async function startServer() {
           req.header('x-geo-longitude') ??
           req.header('x-vercel-ip-longitude')
       );
-      if (Number.isFinite(hdrLat) && Number.isFinite(hdrLon) && (hdrLat !== 0 || hdrLon !== 0)) {
+      if (
+        Number.isFinite(hdrLat) &&
+        Number.isFinite(hdrLon) &&
+        Math.abs(hdrLat) <= 90 &&
+        Math.abs(hdrLon) <= 180 &&
+        (hdrLat !== 0 || hdrLon !== 0)
+      ) {
         lat = hdrLat;
         lon = hdrLon;
       }
     }
 
-    if (lat === null || lon === null) {
-      res.json({ qth: null });
+    if (lat !== null && lon !== null) {
+      res.json({
+        source: 'header',
+        qth: {
+          lat: Number(lat.toFixed(4)),
+          lon: Number(lon.toFixed(4)),
+          grid: maidenheadFromLatLon(lat, lon),
+        },
+      });
       return;
     }
 
-    res.json({
-      qth: {
-        lat: Number(lat.toFixed(4)),
-        lon: Number(lon.toFixed(4)),
-        grid: maidenheadFromLatLon(lat, lon),
-      },
-    });
+    // Attempt cached public IP geolocation when proxy geo headers are absent
+    const clientIp = extractPublicClientIp(req);
+    if (clientIp) {
+      const nowMs = Date.now();
+      const cached = ipGeoCache.get(clientIp);
+      if (cached && nowMs < cached.expiresAtMs) {
+        if (cached.qth) {
+          res.json({ source: 'ip', qth: cached.qth });
+          return;
+        }
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2200);
+        try {
+          const resp = await fetch(`https://ipwho.is/${encodeURIComponent(clientIp)}`, {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          });
+          if (resp.ok) {
+            const payload = (await resp.json().catch(() => null)) as {
+              success?: boolean;
+              latitude?: number;
+              longitude?: number;
+            } | null;
+            if (
+              payload?.success &&
+              typeof payload.latitude === 'number' &&
+              typeof payload.longitude === 'number' &&
+              Number.isFinite(payload.latitude) &&
+              Number.isFinite(payload.longitude)
+            ) {
+              const qth = {
+                lat: Number(payload.latitude.toFixed(4)),
+                lon: Number(payload.longitude.toFixed(4)),
+                grid: maidenheadFromLatLon(payload.latitude, payload.longitude),
+              };
+              if (ipGeoCache.size > 500) ipGeoCache.clear();
+              ipGeoCache.set(clientIp, { qth, expiresAtMs: nowMs + 3_600_000 });
+              res.json({ source: 'ip', qth });
+              return;
+            }
+          }
+          ipGeoCache.set(clientIp, { qth: null, expiresAtMs: nowMs + 300_000 });
+        } catch {
+          ipGeoCache.set(clientIp, { qth: null, expiresAtMs: nowMs + 120_000 });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+
+    // Fallback to client timezone or proxy country header if available
+    const tzParam = typeof req.query.tz === 'string' ? req.query.tz.trim() : '';
+    const tzQth = tzParam ? estimateQthFromTimeZone(tzParam) : null;
+    if (tzQth) {
+      res.json({ source: 'timezone', qth: tzQth });
+      return;
+    }
+
+    const countryHdr = (
+      req.header('x-appengine-country') ??
+      req.header('cf-ipcountry') ??
+      req.header('x-country-code') ??
+      ''
+    )
+      .trim()
+      .toUpperCase();
+    if (/^[A-Z]{2}$/.test(countryHdr) && countryHdr !== 'XX' && countryHdr !== 'T1') {
+      const countrySpec = getHrCountrySpec(countryHdr);
+      res.json({ source: 'timezone', qth: countrySpec.defaultQth });
+      return;
+    }
+
+    res.json({ source: null, qth: null });
   });
 
   // -------------------------------------------------------------------------
@@ -943,7 +1418,7 @@ async function startServer() {
     if (radioId && assignedRadios.has(radioId)) {
       const existing = assignedRadios.get(radioId)!;
       const existingRecord = callsignRegistry.find((r) => r.callsign === existing.callsign) ?? {
-        id: `assigned-${radioId}`,
+        id: `assigned-${existing.callsign.toLowerCase()}`,
         callsign: existing.callsign,
         type: existing.type,
         countryCode: existing.countryCode,
@@ -1029,7 +1504,7 @@ async function startServer() {
     if (radioId && assignedRadios.has(radioId)) {
       const existing = assignedRadios.get(radioId)!;
       const existingRecord = callsignRegistry.find((r) => r.callsign === existing.callsign) ?? {
-        id: `assigned-${radioId}`,
+        id: `assigned-${existing.callsign.toLowerCase()}`,
         callsign: existing.callsign,
         type: existing.type,
         countryCode: existing.countryCode,
@@ -1128,7 +1603,7 @@ async function startServer() {
     const spotter = sanitizeCallsign(body.spotter);
     const dxCall = sanitizeCallsign(body.dxCall);
     if (bannedCallsigns.has(spotter)) {
-      res.status(403).json({ error: 'This callsign is blocked by ZS1ROM Net Control.' });
+      res.status(403).json({ error: `This callsign is blocked by ${ADMIN_OPERATOR_CALLSIGN} Net Control.` });
       return;
     }
     const band = (body.band as BandId) || '20m';
@@ -1159,18 +1634,23 @@ async function startServer() {
   });
 
   // -------------------------------------------------------------------------
-  // QSO Logbook API (Permanent, uncapped storage unless manually removed)
+  // Private Per-User QSO Logbook API (Permanent, uncapped, strictly partitioned)
   // -------------------------------------------------------------------------
-  app.get('/api/qsos', (_req, res) => {
+  app.get('/api/qsos', (req, res) => {
+    const ownerKey = requireLogbookOwnerKey(req, res);
+    if (!ownerKey) return;
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
-      qsos: qsoLogStore.getAll(),
-      deletedIds: qsoLogStore.getDeletedIds(),
+      qsos: qsoLogStore.getAll(ownerKey),
+      deletedIds: qsoLogStore.getDeletedIds(ownerKey),
     });
   });
 
   app.post('/api/qsos', (req, res) => {
+    const ownerKey = requireLogbookOwnerKey(req, res);
+    if (!ownerKey) return;
     const body = req.body ?? {};
-    const entry = qsoLogStore.add(body);
+    const entry = qsoLogStore.add(ownerKey, body);
     if (!entry) {
       res.status(400).json({ error: 'Callsign is required' });
       return;
@@ -1179,21 +1659,25 @@ async function startServer() {
   });
 
   app.post('/api/qsos/sync', (req, res) => {
+    const ownerKey = requireLogbookOwnerKey(req, res);
+    if (!ownerKey) return;
     const body = req.body ?? {};
     const incomingQsos = Array.isArray(body.qsos) ? body.qsos : [];
     const incomingDeletedIds = Array.isArray(body.deletedIds) ? body.deletedIds : [];
-    const result = qsoLogStore.syncBatch(incomingQsos, incomingDeletedIds);
+    const result = qsoLogStore.syncBatch(ownerKey, incomingQsos, incomingDeletedIds);
     res.json(result);
   });
 
   app.delete('/api/qsos/:id', (req, res) => {
+    const ownerKey = requireLogbookOwnerKey(req, res);
+    if (!ownerKey) return;
     const id = req.params.id;
-    qsoLogStore.remove(id);
+    qsoLogStore.remove(ownerKey, id);
     res.json({ ok: true, id });
   });
 
   // -------------------------------------------------------------------------
-  // ZS1ROM Admin Panel API (Strict Operator + Server-Side Passcode Security)
+  // ZS1AR Admin Panel API (Strict Operator + Server-Side Passcode Security)
   // -------------------------------------------------------------------------
   app.get('/api/admin/status', (_req, res) => {
     res.json(adminAuth.getStatus());
@@ -1244,7 +1728,7 @@ async function startServer() {
 
   app.get('/api/admin/members', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
-      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      res.status(401).json({ error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` });
       return;
     }
     const activeStations = Array.from(clients.values()).map((c) => c.station);
@@ -1258,7 +1742,7 @@ async function startServer() {
 
   app.post('/api/admin/assist', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
-      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      res.status(401).json({ error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` });
       return;
     }
     const body = req.body ?? {};
@@ -1331,7 +1815,7 @@ async function startServer() {
           newGroupId: nextGroupId,
           newBand: nextBand,
           newFrequencyHz: nextFreqHz,
-          message: message ?? 'Net Control ZS1ROM updated your station configuration to assist you.',
+          message: message ?? `Net Control ${ADMIN_OPERATOR_CALLSIGN} updated your station configuration to assist you.`,
           timestampUtc: nowUtcLabel(),
         })
       );
@@ -1343,7 +1827,7 @@ async function startServer() {
 
   app.post('/api/admin/announce', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
-      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      res.status(401).json({ error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` });
       return;
     }
     const body = req.body ?? {};
@@ -1380,7 +1864,7 @@ async function startServer() {
     forcedMode?: 'block'
   ) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
-      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      res.status(401).json({ error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` });
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -1475,7 +1959,7 @@ async function startServer() {
 
   app.post('/api/admin/unban', (req, res) => {
     if (!verifyAdminBearer(req.header('authorization'))) {
-      res.status(401).json({ error: 'ZS1ROM admin authentication required.' });
+      res.status(401).json({ error: `${ADMIN_OPERATOR_CALLSIGN} admin authentication required.` });
       return;
     }
     const call = normalizeTargetCallsign(req.body?.callsign);
@@ -1570,6 +2054,7 @@ async function startServer() {
         propagation: sharedPropagation,
         clusterSpots: dxClusterSpots,
         roamingAi: getCurrentRoamingAiState(sharedPropagation),
+        roamingStations: getActiveRoamingAiRoster(sharedPropagation),
       })
     );
     broadcastAllStations();
@@ -1591,7 +2076,7 @@ async function startServer() {
         const nextCall =
           msg.callsign !== undefined ? sanitizeCallsign(msg.callsign) : conn.station.callsign;
         if (bannedCallsigns.has(nextCall)) {
-          ws.send(JSON.stringify({ type: 'admin:removed', reason: 'Callsign removed by ZS1ROM Admin.' }));
+          ws.send(JSON.stringify({ type: 'admin:removed', reason: `Callsign removed by ${ADMIN_OPERATOR_CALLSIGN} Admin.` }));
           ws.close(4003, 'Callsign banned');
           clients.delete(clientId);
           broadcastAllStations();
@@ -1889,19 +2374,28 @@ async function startServer() {
   }, 15_000);
   clusterPruneTimer.unref?.();
 
-  // Initialize Roaming AI HF Operator on an open DR2W band and roam automatically when idle
-  const initialRoaming = getCurrentRoamingAiState(sharedPropagation);
-  upsertRoamingAiClusterSpot(buildRoamingAiClusterSpot(initialRoaming));
+  // Initialize simultaneous Roaming AI HF Operators across open DR2W bands and roam automatically when idle
+  const initialRoster = getActiveRoamingAiRoster(sharedPropagation);
+  upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(initialRoster));
   void prewarmRoamingAiCqAudio(sharedPropagation);
   const roamingAiTimer = setInterval(() => {
+    const nowMs = Date.now();
     const current = getCurrentRoamingAiState(sharedPropagation);
-    if (Date.now() >= current.nextRoamAtMs) {
+    let rosterChanged = false;
+    if (nowMs >= current.nextRoamAtMs) {
       const next = roamToNextBand(sharedPropagation, { force: false });
       if (next.roamed) {
-        upsertRoamingAiClusterSpot(next.spot);
-        broadcastRoamingAiState();
+        rosterChanged = true;
         void prewarmRoamingAiCqAudio(sharedPropagation);
       }
+    }
+    const bg = rotateBackgroundRoamingRoster(sharedPropagation, nowMs);
+    if (bg.changed) {
+      rosterChanged = true;
+    }
+    if (rosterChanged) {
+      upsertRoamingAiClusterSpots(buildRoamingAiRosterClusterSpots(bg.roster));
+      broadcastRoamingAiState(sharedPropagation);
     }
   }, 30_000);
   roamingAiTimer.unref?.();

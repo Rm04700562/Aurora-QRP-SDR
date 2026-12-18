@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildActiveWaterfallStations,
   buildWaterfallColorLut,
   clearWaterfallBuffer,
   collectVisibleSignalMarkers,
@@ -298,13 +299,33 @@ test('incoming off-frequency live station renders even when marginal (propagatio
   assert.ok(peer2Peak > -95, `Expected incoming RF burst peak above -95 dBm, got ${peer2Peak}`);
 });
 
-test('waterfall excludes beacons and only renders real incoming stations and bursts', () => {
+test('waterfall renders active copyable AI stations (ARRL 20m/80m, 40m QSO, Roaming AI) and hides them when closed or non-voice beacons', () => {
   const realStation = makeStation('peer-a', 14_236_000, { mode: 'USB', isBeacon: false });
-  const arrlBeacon = makeStation('beacon-arrl-news', 14_290_000, {
+  const arrl20 = makeStation('beacon-arrl-news', 14_290_000, {
     callsign: 'ARRL NEWS',
+    band: '20m',
     isBeacon: true,
     mode: 'USB',
   });
+  const roamingAi = makeStation('ai-roaming-operator', 14_265_000, {
+    callsign: 'EA5MCR',
+    band: '20m',
+    isBeacon: false,
+    mode: 'USB',
+  });
+  const syntheticBeacon = makeStation('beacon-synthetic-test', 14_250_000, {
+    callsign: 'TESTBCN',
+    band: '20m',
+    isBeacon: true,
+    mode: 'CW',
+  });
+
+  const openStations = [
+    { station: realStation, evalResult: makeEval('peer-a', { rxPowerDbm: -74, snrDb: 36, propagationOpen: true }) },
+    { station: arrl20, evalResult: makeEval('beacon-arrl-news', { rxPowerDbm: -68, snrDb: 40, propagationOpen: true }) },
+    { station: roamingAi, evalResult: makeEval('ai-roaming-operator', { rxPowerDbm: -72, snrDb: 34, propagationOpen: true }) },
+    { station: syntheticBeacon, evalResult: makeEval('beacon-synthetic-test', { rxPowerDbm: -60, snrDb: 45, propagationOpen: true }) },
+  ];
 
   const slice = synthesizeSpectrumSlice({
     bins: 240,
@@ -322,20 +343,25 @@ test('waterfall excludes beacons and only renders real incoming stations and bur
     isTransmitting: false,
     micRms: 0,
     nowMs: 1000,
-    stations: [
-      { station: realStation, evalResult: makeEval('peer-a', { rxPowerDbm: -74 }) },
-      { station: arrlBeacon, evalResult: makeEval('beacon-arrl-news', { rxPowerDbm: -60 }) },
-    ],
+    stations: openStations,
     randomFn: () => 0.5,
   });
 
-  // Real station near 14.236 MHz (+1kHz voice = 14.237 MHz -> norm = (14237000 - 14235000)/60000 = 0.033 -> bin ~ 8)
+  // Real peer near 14.236 MHz (+1kHz voice -> bin ~ 8)
   const realPeak = Math.max(...slice.slice(4, 16));
   assert.ok(realPeak > -95, `Expected real station peak above -95 dBm, got ${realPeak}`);
 
-  // ARRL NEWS beacon at 14.290 MHz (norm ~ 0.93 -> bin ~ 223) must remain at noise floor on waterfall
-  const beaconAreaMax = Math.max(...slice.slice(215, 232));
-  assert.ok(beaconAreaMax < -115, `Expected beacon excluded from waterfall, got ${beaconAreaMax}`);
+  // Roaming AI at 14.265 MHz (+1kHz voice -> bin ~ 124) must be clearly visible
+  const roamingPeak = Math.max(...slice.slice(118, 134));
+  assert.ok(roamingPeak > -95, `Expected Roaming AI peak above -95 dBm, got ${roamingPeak}`);
+
+  // 20m ARRL NEWS at 14.290 MHz (+1kHz voice -> bin ~ 224) must be clearly visible
+  const arrlPeak = Math.max(...slice.slice(218, 234));
+  assert.ok(arrlPeak > -95, `Expected 20m ARRL NEWS peak above -95 dBm, got ${arrlPeak}`);
+
+  // Non-voice synthetic beacon at 14.250 MHz (bin ~ 60) stays excluded at noise floor
+  const syntheticPeak = Math.max(...slice.slice(55, 65));
+  assert.ok(syntheticPeak < -115, `Expected non-voice beacon excluded, got ${syntheticPeak}`);
 
   const markers = collectVisibleSignalMarkers({
     centerFreqHz: 14_265_000,
@@ -344,16 +370,88 @@ test('waterfall excludes beacons and only renders real incoming stations and bur
     canvasWidth: 680,
     band: '20m',
     nowMs: 1000,
-    stations: [
-      { station: realStation, evalResult: makeEval('peer-a') },
-      { station: arrlBeacon, evalResult: makeEval('beacon-arrl-news') },
-    ],
+    stations: openStations,
   });
 
-  assert.equal(markers.length, 1);
-  assert.equal(markers[0].kind, 'live');
-  assert.equal(markers[0].freqHz, 14_236_000);
-  assert.equal('callsign' in markers[0], false);
+  assert.equal(markers.length, 3);
+  const peerMarker = markers.find((m) => m.freqHz === 14_236_000);
+  const roamingMarker = markers.find((m) => m.freqHz === 14_265_000);
+  const arrlMarker = markers.find((m) => m.freqHz === 14_290_000);
+  assert.equal(peerMarker?.kind, 'live');
+  assert.equal('callsign' in (peerMarker ?? {}), false);
+  assert.equal('label' in (peerMarker ?? {}), false);
+  assert.equal(roamingMarker?.kind, 'ai');
+  assert.equal('callsign' in (roamingMarker ?? {}), false);
+  assert.equal('label' in (roamingMarker ?? {}), false);
+  assert.equal(arrlMarker?.kind, 'ai');
+  assert.equal('callsign' in (arrlMarker ?? {}), false);
+  assert.equal('label' in (arrlMarker ?? {}), false);
+
+  // 40m QSO (7.185 MHz LSB) and 80m ARRL (3.990 MHz LSB) render visibly when open and vanish when closed
+  const qso40 = makeStation('beacon-ham-qso-40m', 7_185_000, {
+    callsign: '40M QSO',
+    band: '40m',
+    isBeacon: true,
+    mode: 'LSB',
+  });
+  const slice40Open = synthesizeSpectrumSlice({
+    bins: 240,
+    centerFreqHz: 7_185_000,
+    spanKhz: 25,
+    zoom: 1,
+    mode: 'LSB',
+    band: '40m',
+    filterWidthKhz: 2.4,
+    rfGainPct: 50,
+    noiseFloorDbm: -115,
+    noiseReductionPct: 50,
+    noiseBlankerPct: 0,
+    notchPct: 0,
+    isTransmitting: false,
+    micRms: 0,
+    nowMs: 1000,
+    stations: [{ station: qso40, evalResult: makeEval('beacon-ham-qso-40m', { rxPowerDbm: -78, snrDb: 28, propagationOpen: true }) }],
+    randomFn: () => 0.5,
+  });
+  // LSB voice extends below 7.185 MHz -> bins ~ 102..119
+  const peak40Open = Math.max(...slice40Open.slice(96, 122));
+  assert.ok(peak40Open > -92, `Expected 40m QSO LSB voice peak above -92 dBm, got ${peak40Open}`);
+
+  const markers40Open = collectVisibleSignalMarkers({
+    centerFreqHz: 7_185_000,
+    spanKhz: 25,
+    zoom: 1,
+    canvasWidth: 680,
+    band: '40m',
+    nowMs: 1000,
+    stations: [{ station: qso40, evalResult: makeEval('beacon-ham-qso-40m', { rxPowerDbm: -78, snrDb: 28, propagationOpen: true }) }],
+  });
+  assert.equal(markers40Open.length, 1);
+  assert.equal(markers40Open[0].kind, 'ai');
+  assert.equal('callsign' in markers40Open[0], false);
+  assert.equal('label' in markers40Open[0], false);
+
+  const slice40Closed = synthesizeSpectrumSlice({
+    bins: 240,
+    centerFreqHz: 7_185_000,
+    spanKhz: 25,
+    zoom: 1,
+    mode: 'LSB',
+    band: '40m',
+    filterWidthKhz: 2.4,
+    rfGainPct: 50,
+    noiseFloorDbm: -115,
+    noiseReductionPct: 50,
+    noiseBlankerPct: 0,
+    notchPct: 0,
+    isTransmitting: false,
+    micRms: 0,
+    nowMs: 1000,
+    stations: [{ station: qso40, evalResult: makeEval('beacon-ham-qso-40m', { rxPowerDbm: -135, snrDb: -20, propagationOpen: false }) }],
+    randomFn: () => 0.5,
+  });
+  const peak40Closed = Math.max(...slice40Closed.slice(96, 122));
+  assert.ok(peak40Closed < -110, `Expected closed 40m QSO absent from waterfall, got ${peak40Closed}`);
 });
 
 test('clearWaterfallBuffer resets all RGBA pixels to dark slate after transmission ends', () => {
@@ -530,4 +628,123 @@ test('getDefaultSpanKhzForBandAndMode selects band-appropriate spans that respec
   assert.equal(getDefaultSpanKhzForBandAndMode('80m', 'LSB'), 50);
   assert.equal(getDefaultSpanKhzForBandAndMode('20m', 'USB'), 25);
 });
+
+test('buildActiveWaterfallStations hides idle AI operators and unplayed voice channels until QSO activity begins', () => {
+  const idlePeer = makeStation('peer-idle', 14_236_000, { mode: 'USB', isTransmitting: false });
+  const roamingAi = makeStation('ai-roaming-operator', 14_265_000, {
+    callsign: 'EA5MCR',
+    band: '20m',
+    mode: 'USB',
+    isTransmitting: false,
+  });
+  const arrl20 = makeStation('beacon-arrl-news', 14_290_000, {
+    callsign: 'ARRL NEWS',
+    band: '20m',
+    isBeacon: true,
+    mode: 'USB',
+    isTransmitting: true, // hardcoded true on beacon metadata even when not playing
+  });
+
+  const evaluatedStations = [
+    { station: idlePeer, evalResult: makeEval('peer-idle', { rxPowerDbm: -74, snrDb: 36, propagationOpen: true }) },
+    { station: roamingAi, evalResult: makeEval('ai-roaming-operator', { rxPowerDbm: -70, snrDb: 38, propagationOpen: true }) },
+  ];
+  const voiceBeacons = [
+    { station: arrl20, evalResult: makeEval('beacon-arrl-news', { rxPowerDbm: -68, snrDb: 40, propagationOpen: true }) },
+  ];
+
+  // 1. No active QSO or playback -> zero markers & flat noise floor across entire band slice
+  const idleStations = buildActiveWaterfallStations({
+    evaluatedStations,
+    roamingAiStationId: roamingAi.id,
+    roamingAiSpeaking: false,
+    voiceBeacons,
+    isPoweredOn: true,
+    isTransmitting: false,
+    audioEnabled: true,
+    playingVoiceBeaconBand: null,
+  });
+
+  const idleMarkers = collectVisibleSignalMarkers({
+    centerFreqHz: 14_265_000,
+    spanKhz: 60,
+    zoom: 1,
+    canvasWidth: 680,
+    band: '20m',
+    nowMs: 1000,
+    stations: idleStations,
+  });
+  assert.equal(idleMarkers.length, 0);
+
+  const idleSlice = synthesizeSpectrumSlice({
+    bins: 240,
+    centerFreqHz: 14_265_000,
+    spanKhz: 60,
+    zoom: 1,
+    mode: 'USB',
+    band: '20m',
+    filterWidthKhz: 2.4,
+    rfGainPct: 50,
+    noiseFloorDbm: -120,
+    noiseReductionPct: 50,
+    noiseBlankerPct: 0,
+    notchPct: 0,
+    isTransmitting: false,
+    micRms: 0,
+    nowMs: 1000,
+    stations: idleStations,
+    randomFn: () => 0.5,
+  });
+  const maxIdleDbm = Math.max(...idleSlice);
+  assert.ok(maxIdleDbm < -112, `Expected quiet noise floor (< -112 dBm) when idle, got ${maxIdleDbm}`);
+
+  // 2. When Roaming AI actively speaks -> only Roaming AI appears; unplayed ARRL 20m stays hidden
+  const speakingStations = buildActiveWaterfallStations({
+    evaluatedStations,
+    roamingAiStationId: roamingAi.id,
+    roamingAiSpeaking: true,
+    voiceBeacons,
+    isPoweredOn: true,
+    isTransmitting: false,
+    audioEnabled: true,
+    playingVoiceBeaconBand: null,
+  });
+  const speakingMarkers = collectVisibleSignalMarkers({
+    centerFreqHz: 14_265_000,
+    spanKhz: 60,
+    zoom: 1,
+    canvasWidth: 680,
+    band: '20m',
+    nowMs: 1000,
+    stations: speakingStations,
+  });
+  assert.equal(speakingMarkers.length, 1);
+  assert.equal(speakingMarkers[0].kind, 'ai');
+  assert.equal('label' in speakingMarkers[0], false);
+
+  // 3. When 20m voice broadcast actively plays -> W1AW ARRL appears on waterfall (without callsign tag)
+  const playingBroadcastStations = buildActiveWaterfallStations({
+    evaluatedStations,
+    roamingAiStationId: roamingAi.id,
+    roamingAiSpeaking: false,
+    voiceBeacons,
+    isPoweredOn: true,
+    isTransmitting: false,
+    audioEnabled: true,
+    playingVoiceBeaconBand: '20m',
+  });
+  const broadcastMarkers = collectVisibleSignalMarkers({
+    centerFreqHz: 14_265_000,
+    spanKhz: 60,
+    zoom: 1,
+    canvasWidth: 680,
+    band: '20m',
+    nowMs: 1000,
+    stations: playingBroadcastStations,
+  });
+  assert.equal(broadcastMarkers.length, 1);
+  assert.equal(broadcastMarkers[0].kind, 'ai');
+  assert.equal('label' in broadcastMarkers[0], false);
+});
+
 

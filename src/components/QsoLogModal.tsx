@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookMarked, Download, Plus, Trash2, X } from 'lucide-react';
+import { BookMarked, Check, Copy, Download, Key, Plus, Shield, ShieldCheck, Trash2, X } from 'lucide-react';
 import { resolveGridForCallsign } from '../radio/digitalModes';
 import { formatFrequencyMhz } from '../radio/physics';
 import { BandId, CallsignRecord, QsoEntry, RadioMode, RemoteStation } from '../types/radio';
@@ -7,6 +7,9 @@ import { BandId, CallsignRecord, QsoEntry, RadioMode, RemoteStation } from '../t
 interface QsoLogModalProps {
   open: boolean;
   qsos: QsoEntry[];
+  stationCallsign?: string;
+  logbookOwnerSecret?: string;
+  onRestoreLogbookSecret?: (secret: string) => boolean;
   currentBand: BandId;
   currentFrequencyHz: number;
   currentMode: RadioMode;
@@ -23,6 +26,9 @@ interface QsoLogModalProps {
 export const QsoLogModal: React.FC<QsoLogModalProps> = ({
   open,
   qsos,
+  stationCallsign,
+  logbookOwnerSecret,
+  onRestoreLogbookSecret,
   currentBand,
   currentFrequencyHz,
   currentMode,
@@ -44,11 +50,17 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [showKeyManager, setShowKeyManager] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [restoreInput, setRestoreInput] = useState('');
+  const [restoreMessage, setRestoreMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
     if (!open) {
       setConfirmDeleteId(null);
+      setShowKeyManager(false);
+      setRestoreMessage(null);
     }
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
@@ -64,6 +76,8 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
     setRstRcvd(currentMode === 'CW' || currentMode === 'RTTY' ? '599' : '59');
     setError('');
     setConfirmDeleteId(null);
+    setShowKeyManager(false);
+    setRestoreMessage(null);
   }, [open, suggestedCallsign, suggestedGrid, currentMode, knownStations, callsignRecords]);
 
   if (!open) return null;
@@ -77,11 +91,51 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
     }
   };
 
+  const handleCopyKey = async () => {
+    if (!logbookOwnerSecret) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(logbookOwnerSecret);
+        setCopiedKey(true);
+        setTimeout(() => setCopiedKey(false), 2000);
+      }
+    } catch {
+      // Fallback
+    }
+  };
+
+  const handleRestoreKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = restoreInput.trim();
+    if (!clean) {
+      setRestoreMessage({ type: 'error', text: 'Enter a valid station passkey.' });
+      return;
+    }
+    if (!onRestoreLogbookSecret) {
+      setRestoreMessage({ type: 'error', text: 'Key restoration not supported in this session.' });
+      return;
+    }
+    const ok = onRestoreLogbookSecret(clean);
+    if (ok) {
+      setRestoreMessage({
+        type: 'success',
+        text: 'Station passkey updated! Loading contacts from this partition...',
+      });
+      setRestoreInput('');
+      setTimeout(() => setRestoreMessage(null), 4000);
+    } else {
+      setRestoreMessage({
+        type: 'error',
+        text: 'Invalid passkey format. Keys must be alphanumeric (24-128 characters).',
+      });
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = callsign.trim().toUpperCase();
     if (!cleaned) {
-      setError('Enter the contacted station callsign (e.g. ZS1ROM).');
+      setError('Enter the contacted station callsign (e.g. ZS1AR).');
       return;
     }
     const resolvedGrid =
@@ -131,7 +185,8 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'aurora-qrp-logbook.csv';
+    const sanitizedCall = (stationCallsign || 'station').toLowerCase().replace(/[^a-z0-9]/g, '_');
+    a.download = `aurora-qrp-logbook-${sanitizedCall}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -148,16 +203,35 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
           <div className="flex items-center gap-2">
             <BookMarked className="w-5 h-5 text-sky-400" aria-hidden="true" />
             <div>
-              <h2 id="qso-modal-title" className="font-display text-lg font-bold text-white">
-                Station QSO Logbook
-              </h2>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 id="qso-modal-title" className="font-display text-lg font-bold text-white">
+                  Station QSO Logbook
+                </h2>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono-tabular bg-emerald-500/10 border border-emerald-500/30 text-emerald-400">
+                  <Shield className="w-3 h-3" />
+                  Private to {stationCallsign || 'Station'}
+                </span>
+              </div>
               <p className="text-xs text-slate-400">
-                Contacts are saved permanently in your logbook until manually removed.
+                Permanently preserved & private per station · Encrypted atomic partition sync
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowKeyManager((v) => !v)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs cursor-pointer transition-colors ${
+                showKeyManager
+                  ? 'border-sky-400 bg-sky-950/40 text-sky-300'
+                  : 'border-[#24364d] bg-[#0a1019] hover:border-slate-400 text-slate-200'
+              }`}
+              title="View station key or sync across devices"
+            >
+              <Key className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+              <span>Station Key</span>
+            </button>
             <button
               type="button"
               onClick={handleExportCsv}
@@ -176,6 +250,102 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Station Passkey & Multi-device Sync Drawer */}
+        {showKeyManager && (
+          <div className="sdr-bezel rounded-md p-3.5 flex flex-col gap-3 bg-[#070d17] border border-sky-900/50">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span className="text-xs font-semibold text-slate-200">
+                  Station Partition Key & Cross-Device Permanence
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-400 font-mono-tabular">
+                Scope: <strong className="text-sky-300">{stationCallsign || 'Default'}</strong>
+              </span>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Your contacts are bound to this station key and stored permanently in atomic disk records.
+              Log entries never expire and are isolated so other operators cannot view or alter them.
+              Use this passkey to sync or access your logbook from another laptop, browser, or device.
+            </p>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {/* Current Key & Copy */}
+              <div className="flex flex-col gap-1.5 p-2.5 rounded bg-[#0b1422] border border-[#1b2b3f]">
+                <label className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
+                  Your Private Station Key
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={logbookOwnerSecret || ''}
+                    className="w-full px-2 py-1 rounded bg-[#05080f] border border-[#203248] font-mono text-[11px] text-sky-200 select-all"
+                    title="Private station key"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyKey}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedKey ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Restore / Switch Key */}
+              <form
+                onSubmit={handleRestoreKey}
+                className="flex flex-col gap-1.5 p-2.5 rounded bg-[#0b1422] border border-[#1b2b3f]"
+              >
+                <label htmlFor="restore-key-input" className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
+                  Sync From Another Device / Enter Key
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="restore-key-input"
+                    type="text"
+                    value={restoreInput}
+                    onChange={(e) => setRestoreInput(e.target.value)}
+                    placeholder="Paste existing station key"
+                    className="w-full px-2 py-1 rounded bg-[#05080f] border border-[#203248] font-mono text-[11px] text-white focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    Switch Key
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            {restoreMessage && (
+              <div
+                className={`text-xs px-2.5 py-1 rounded ${
+                  restoreMessage.type === 'success'
+                    ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
+                    : 'bg-rose-950/60 border border-rose-500/40 text-rose-300'
+                }`}
+              >
+                {restoreMessage.text}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Log Form */}
         <form onSubmit={handleSubmit} className="sdr-bezel rounded-md p-3 flex flex-col gap-3">
@@ -211,7 +381,7 @@ export const QsoLogModal: React.FC<QsoLogModalProps> = ({
                 type="text"
                 value={callsign}
                 onChange={(e) => handleCallsignChange(e.target.value)}
-                placeholder="e.g. ZS1ROM"
+                placeholder="e.g. ZS1AR"
                 className="w-full px-2.5 py-1.5 rounded border border-[#24364d] bg-[#080d14] font-mono-tabular text-xs text-white uppercase focus:outline-none focus:border-sky-400"
               />
             </div>

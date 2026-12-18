@@ -336,7 +336,7 @@ export interface RoamingAiQsoTurnResponse {
   operatorNotes: string;
   audioBase64: string;
   audioMimeType: string;
-  audioSource?: 'gemini' | 'backup' | 'fallback';
+  audioSource?: 'neural' | 'gemini' | 'backup' | 'fallback';
   noCopy?: boolean;
   noCopyReason?: string;
   recommendedBearingDeg?: number;

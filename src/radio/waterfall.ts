@@ -1,4 +1,90 @@
 import { BandId, RadioMode, RemoteStation, SignalEvaluation } from '../types/radio';
+import { ARRL_VOICE_MIN_SNR_DB, isVoiceBeaconId } from './beacons';
+
+export const ROAMING_AI_STATION_ID = 'ai-roaming-operator';
+
+export function isRoamingAiStationId(id: string): boolean {
+  return id === ROAMING_AI_STATION_ID || id.startsWith(`${ROAMING_AI_STATION_ID}:`);
+}
+
+export function isAiWaterfallStation(station: RemoteStation): boolean {
+  return isVoiceBeaconId(station.id) || isRoamingAiStationId(station.id);
+}
+
+export function isAiStationVisibleOnWaterfall(
+  station: RemoteStation,
+  evalResult: SignalEvaluation
+): boolean {
+  if (!station.isTransmitting) return false;
+  if (!evalResult.propagationOpen || evalResult.propagationRating === 'Aurora') return false;
+  if (isVoiceBeaconId(station.id)) {
+    return evalResult.snrDb >= ARRL_VOICE_MIN_SNR_DB;
+  }
+  return true;
+}
+
+export interface BuildActiveWaterfallStationsInput {
+  evaluatedStations: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
+  roamingAiStationId: string | null;
+  roamingAiSpeaking: boolean;
+  roamingAiLinkEval?: SignalEvaluation | null;
+  voiceBeacons: Array<{ station: RemoteStation; evalResult: SignalEvaluation }>;
+  isPoweredOn: boolean;
+  isTransmitting: boolean;
+  audioEnabled: boolean;
+  playingVoiceBeaconBand: BandId | null;
+}
+
+/**
+ * Builds the waterfall station list strictly from actively transmitting stations:
+ * idle Roaming AI operators and unplayed 20m/40m/80m voice channels stay invisible so the
+ * waterfall never displays band activity when there is no QSO activity.
+ */
+export function buildActiveWaterfallStations(
+  input: BuildActiveWaterfallStationsInput
+): Array<{ station: RemoteStation; evalResult: SignalEvaluation }> {
+  const {
+    evaluatedStations,
+    roamingAiStationId,
+    roamingAiSpeaking,
+    roamingAiLinkEval,
+    voiceBeacons,
+    isPoweredOn,
+    isTransmitting,
+    audioEnabled,
+    playingVoiceBeaconBand,
+  } = input;
+
+  const liveStations = evaluatedStations.map((entry) => {
+    if (roamingAiStationId && entry.station.id === roamingAiStationId) {
+      return {
+        ...entry,
+        station: {
+          ...entry.station,
+          isTransmitting: Boolean(roamingAiSpeaking || entry.station.isTransmitting),
+        },
+        evalResult: roamingAiLinkEval ?? entry.evalResult,
+      };
+    }
+    return entry;
+  });
+
+  const gatedBeacons = voiceBeacons.map((entry) => ({
+    ...entry,
+    station: {
+      ...entry.station,
+      isTransmitting: Boolean(
+        isPoweredOn &&
+          !isTransmitting &&
+          audioEnabled &&
+          playingVoiceBeaconBand !== null &&
+          playingVoiceBeaconBand === entry.station.band
+      ),
+    },
+  }));
+
+  return [...liveStations, ...gatedBeacons];
+}
 
 export const WATERFALL_PLOT_LEFT = 36;
 export const WATERFALL_PLOT_RIGHT = 8;
@@ -57,7 +143,7 @@ export interface SpectrumSampleInput {
 export interface VisibleSignalMarker {
   x: number;
   freqHz: number;
-  kind: 'live';
+  kind: 'live' | 'ai';
 }
 
 export interface CollectVisibleSignalMarkersInput {
@@ -72,8 +158,9 @@ export interface CollectVisibleSignalMarkersInput {
 }
 
 /**
- * Collects deduplicated x-positions for visible real incoming stations and real RF bursts
- * strictly without exposing any callsign labels or synthetic beacons.
+ * Collects deduplicated x-positions for visible incoming stations, active AI stations
+ * (20m/80m W1AW ARRL, 40m QSO, Roaming AI), and real RF bursts.
+ * Waterfall markers never expose callsigns or station label tags.
  */
 export function collectVisibleSignalMarkers(
   input: CollectVisibleSignalMarkersInput
@@ -85,9 +172,16 @@ export function collectVisibleSignalMarkers(
 
   const isDuplicate = (x: number) => markers.some((m) => Math.abs(m.x - x) < 6);
 
-  // 1. Real connected stations currently transmitting on this band
+  // 1. Connected human peers & copyable AI stations currently active on this band
   for (const item of input.stations) {
-    if (item.station.band !== input.band || !item.station.isTransmitting || item.station.isBeacon) {
+    if (item.station.band !== input.band || !item.station.isTransmitting) {
+      continue;
+    }
+    const isAi = isAiWaterfallStation(item.station);
+    if (item.station.isBeacon && !isVoiceBeaconId(item.station.id)) {
+      continue;
+    }
+    if (isAi && !isAiStationVisibleOnWaterfall(item.station, item.evalResult)) {
       continue;
     }
     const x = frequencyHzToPixelX(
@@ -98,7 +192,7 @@ export function collectVisibleSignalMarkers(
       input.zoom
     );
     if (x >= minX && x <= maxX && !isDuplicate(x)) {
-      markers.push({ x, freqHz: item.station.frequencyHz, kind: 'live' });
+      markers.push({ x, freqHz: item.station.frequencyHz, kind: isAi ? 'ai' : 'live' });
     }
   }
 
@@ -577,20 +671,36 @@ export function synthesizeSpectrumSlice(input: SpectrumSampleInput): Float32Arra
       }
     }
 
-    // 2. Real connected incoming stations actively transmitting on this band (never beacons)
+    // 2. Real connected incoming stations & copyable AI stations actively transmitting on this band
     for (const item of input.stations) {
-      if (!item.station.isTransmitting || item.station.isBeacon) continue;
+      if (!item.station.isTransmitting) continue;
       if (item.station.band !== input.band) continue;
+      const isAi = isAiWaterfallStation(item.station);
+      if (item.station.isBeacon && !isVoiceBeaconId(item.station.id)) continue;
+      if (isAi && !isAiStationVisibleOnWaterfall(item.station, item.evalResult)) continue;
+
       const signedOffset = binFreq - item.station.frequencyHz;
       const distHz = Math.abs(signedOffset);
+      const speechRms =
+        isAi && (item.station.mode === 'USB' || item.station.mode === 'LSB')
+          ? 0.08 +
+            0.09 *
+              Math.abs(
+                Math.sin(input.nowMs * 0.0053 + item.station.frequencyHz * 0.0001) *
+                  Math.cos(input.nowMs * 0.0131 + item.station.frequencyHz * 0.0002)
+              )
+          : undefined;
       const shape = modeSpectralShape(distHz, signedOffset, item.station.mode, input.nowMs, item.station.frequencyHz, {
         minKernelHz,
+        micRms: speechRms,
       });
       if (shape > 0.01) {
         const pulseDb = item.evalResult.propagationOpen
-          ? 1.4 * Math.sin(input.nowMs * 0.015 + item.station.frequencyHz)
+          ? 1.8 * Math.sin(input.nowMs * 0.015 + item.station.frequencyHz)
           : 2.4 * Math.sin(input.nowMs * 0.008 + item.station.frequencyHz);
-        const minVisibleFloor = baseFloor + (item.evalResult.propagationOpen ? 16 : 9);
+        const minVisibleFloor = isAi
+          ? baseFloor + 24
+          : baseFloor + (item.evalResult.propagationOpen ? 16 : 9);
         const sigPeak = Math.max(minVisibleFloor, item.evalResult.rxPowerDbm) + pulseDb;
         if (sigPeak > dbm) {
           dbm = dbm + (sigPeak - dbm) * shape;
